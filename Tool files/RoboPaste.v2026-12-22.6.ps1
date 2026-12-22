@@ -23,7 +23,7 @@ param(
     [string]$ResultFile,      # tests: write the outcome as JSON and close
     [string]$ShotFile         # tests: save a picture of the window at the end
 )
-$ScriptVersion = 'v2026-12-22.5'
+$ScriptVersion = 'v2026-12-22.6'
 $Threads = 8                  # files at once; 1 when either side is a hard drive or a USB stick / SD card
 $BigFileAverage = 8MB         # average file size from which unbuffered copying (/J) is used
 $AppDir = Join-Path $env:LOCALAPPDATA 'RIT-RoboPaste'
@@ -59,6 +59,7 @@ namespace RoboPaste {
     public readonly List<string> Missing = new List<string>();
     public readonly List<string> Differs = new List<string>();
     public readonly List<string> Unreadable = new List<string>();
+    public readonly List<string> DestUnreadable = new List<string>(); // destination side only: what is there is unknown, not empty
     public readonly HashSet<string> Fresh = new HashSet<string>(StringComparer.OrdinalIgnoreCase);  // was not there before
     public HashSet<string> Before;                                    // set after Cancel: Fresh of the first look
     public readonly List<string> Unfinished = new List<string>();     // in Before, there now, and not equal to the source
@@ -71,7 +72,7 @@ namespace RoboPaste {
     void Run() {
       try {
         for (int i = 0; i < src.Length && !Cancel; i++) {
-          if (isDir[i]) Walk(src[i], dst[i], true, src[i].TrimEnd('\\').Length == 2);
+          if (isDir[i]) Walk(src[i], dst[i], true, src[i].TrimEnd('\\').Length == 2, false);
           else One(src[i], dst[i]);
         }
       } catch (Exception e) { Fatal = e.Message; }
@@ -95,7 +96,9 @@ namespace RoboPaste {
       if (e != 18) { err = e; return false; }
       return true;
     }
-    void Walk(string s, string d, bool look, bool root) {
+    void NoDest(string d, int err) { string x = d + "  (Windows error " + err + ")"; Unreadable.Add(x); DestUnreadable.Add(x); }
+    // unknown: a folder above d could not be listed, so nothing under it may be called new.
+    void Walk(string s, string d, bool look, bool root, bool unknown) {
       if (Cancel) return;
       List<FindData> a = new List<FindData>(); int err;
       if (!List(s, a, out err)) { Unreadable.Add(s + "  (Windows error " + err + ")"); }
@@ -105,7 +108,7 @@ namespace RoboPaste {
         if (List(d, b, out err)) {
           there = new Dictionary<string, FindData>(StringComparer.OrdinalIgnoreCase);
           foreach (FindData x in b) there[x.Name] = x;
-        } else if (err != 2 && err != 3) Unreadable.Add(d + "  (Windows error " + err + ")");
+        } else if (err != 2 && err != 3) { unknown = true; NoDest(d, err); }
       }
       foreach (FindData f in a) {
         if (Cancel) return;
@@ -113,8 +116,8 @@ namespace RoboPaste {
         FindData o = new FindData(); bool has = there != null && there.TryGetValue(f.Name, out o);
         if ((f.Attr & 0x10) != 0) {
           if (root && (f.Name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase) || f.Name.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase))) continue;
-          Walk(Join(s, f.Name), Join(d, f.Name), has, false);
-        } else Count(f, has, o, Join(d, f.Name));
+          Walk(Join(s, f.Name), Join(d, f.Name), has, false, unknown);
+        } else Count(f, has, o, Join(d, f.Name), unknown);
       }
     }
     void One(string s, string d) {
@@ -122,17 +125,21 @@ namespace RoboPaste {
       if (h == Bad) { Unreadable.Add(s + "  (Windows error " + Marshal.GetLastWin32Error() + ")"); return; }
       FindClose(h);
       if (IsLink(f)) { Links++; return; }
-      h = FindFirstFileW(Long(d), out o); bool has = h != Bad; if (has) FindClose(h);
-      Count(f, has, o, d);
+      h = FindFirstFileW(Long(d), out o); int err = h == Bad ? Marshal.GetLastWin32Error() : 0;
+      bool has = h != Bad, unknown = !has && err != 2 && err != 3;
+      if (has) FindClose(h); else if (unknown) NoDest(d, err);
+      Count(f, has, o, d, unknown);
     }
-    void Count(FindData f, bool has, FindData o, string where) {
+    void Count(FindData f, bool has, FindData o, string where, bool unknown) {
       long z = Size(f); Files++; Bytes += z;
+      if (unknown) return;                                            // neither new nor existing: never in Fresh
       if (!has) { NewFiles++; NewBytes += z; if (Before == null) Fresh.Add(where); if (Missing.Count < 200) Missing.Add(where); return; }
       // Same rule as robocopy /FFT: equal size, and times within two seconds.
       if ((o.Attr & 0x10) == 0 && Size(o) == z && Math.Abs(Time(f) - Time(o)) <= 20000000) { SameFiles++; return; }
       if (Before != null && (o.Attr & 0x10) == 0 && Before.Contains(where)) Unfinished.Add(where);
       DiffFiles++; DiffBytes += z; if (Differs.Count < 200) Differs.Add(where);
-      if (Time(f) > Time(o)) { NewerFiles++; NewerBytes += z; }
+      // Same rule as robocopy /XO /XC /FFT: newer only when more than two seconds newer.
+      if (Time(f) - Time(o) > 20000000) { NewerFiles++; NewerBytes += z; }
     }
   }
   // What a folder is stored on: network, ssd, hdd, usb or unknown. Only asks Windows; no admin, reads no data.
@@ -259,10 +266,10 @@ function Get-Jobs($Plan, [string]$Mode, [bool]$Unbuffered, [int]$Count = $Thread
     $retry = if ($Network) { '/R:5 /W:5' } else { '/R:2 /W:2' }
     $sw = "/COPY:DAT /DCOPY:DAT /MT:$Count $retry /FFT /XJ /NP /NDL /NJH /NJS /BYTES /FP"
     if ($Unbuffered -and -not $Network) { $sw += ' /J' }
-    if ($Mode -eq 'newer') { $sw += ' /XO' } elseif ($Mode -eq 'skip') { $sw += ' /XC /XN /XO' }
+    if ($Mode -eq 'newer') { $sw += ' /XC /XO' } elseif ($Mode -eq 'skip') { $sw += ' /XC /XN /XO' }
     foreach ($i in @($Plan.Items | Where-Object IsDir)) {
         $extra = ''
-        if ($i.Root) { $extra = ' /A-:SH /XD "' + $i.Source + 'System Volume Information" "' + $i.Source + '$RECYCLE.BIN"' }
+        if ($i.Root) { $extra = ' /XD "' + $i.Source + 'System Volume Information" "' + $i.Source + '$RECYCLE.BIN"' }
         (ConvertTo-Arg $i.Source) + ' ' + (ConvertTo-Arg $i.Target) + " /E $sw$extra"
     }
     foreach ($g in @($Plan.Items | Where-Object { -not $_.IsDir } | Group-Object { [IO.Path]::GetDirectoryName($_.Source) })) {
@@ -281,6 +288,13 @@ function New-Scan($Plan, $Before) {
     if ($null -ne $Before) { $s.Before = $Before }
     $s.Start([string[]]@($Plan.Items | ForEach-Object Source), [string[]]@($Plan.Items | ForEach-Object Target), [bool[]]@($Plan.Items | ForEach-Object IsDir))
     $s
+}
+
+function Clear-RootAttributes($Plan) {
+    # A drive's root folder is hidden + system, and robocopy gives "Drive X" the same. Only that one folder is changed.
+    foreach ($i in @($Plan.Items | Where-Object Root)) {
+        try { if ([IO.Directory]::Exists($i.Target)) { [IO.File]::SetAttributes($i.Target, [Enum]::ToObject([IO.FileAttributes], [int][IO.File]::GetAttributes($i.Target) -band -bnot 6)) } } catch { }
+    }
 }
 
 function Install-Menu {
@@ -303,6 +317,16 @@ function Uninstall-Menu {
     if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
 }
 function Test-Menu { $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($MenuKeys[0] + '\command'); if ($k) { $k.Close(); $true } else { $false } }
+function Test-MenuCurrent {
+    # The menu runs its own copy of this script. True when that copy is this script, or a newer one (never offer to go back).
+    $f = Join-Path $AppDir 'RoboPaste.ps1'
+    if ($ScriptPath -ieq $f) { return $true }
+    if (-not [IO.File]::Exists($f)) { return $false }
+    try { $theirs = [IO.File]::ReadAllText($f).Replace("`r`n","`n"); $mine = [IO.File]::ReadAllText($ScriptPath).Replace("`r`n","`n") } catch { return $false }
+    if ([string]::Equals($theirs, $mine, [StringComparison]::Ordinal)) { return $true }
+    $v = foreach ($t in $theirs, $mine) { if ($t -match '(?m)^\$ScriptVersion = ''v(\d+)-(\d+)-(\d+)\.(\d+)''') { [version]($Matches[1..4] -join '.') } else { [version]'0.0' } }
+    $v[0] -gt $v[1]
+}
 
 if ($LibOnly) { return }
 if ($Install)   { Install-Menu;   'Added "Paste with Robocopy" to the right-click menu.'; return }
@@ -579,7 +603,10 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
           <StackPanel>
             <TextBlock x:Name="MenuHead" Style="{StaticResource Text.Heading}" TextWrapping="Wrap"/>
             <TextBlock x:Name="MenuText" Style="{StaticResource Text.Muted}" Margin="0,4,0,12"/>
-            <Button x:Name="BtnMenu" HorizontalAlignment="Left"/>
+            <StackPanel Orientation="Horizontal">
+              <Button x:Name="BtnMenu" VerticalAlignment="Center"/>
+              <Button x:Name="BtnMenuRemove" Style="{StaticResource Button.Secondary}" VerticalAlignment="Center" Visibility="Collapsed" Content="Remove from right-click menu"/>
+            </StackPanel>
           </StackPanel>
         </Border>
         <TextBlock x:Name="NowHead" Style="{StaticResource Text.Heading}" Margin="0,18,0,2" Text="Or copy something now"/>
@@ -662,7 +689,8 @@ $dark = $Theme -eq 'Dark'
 if ($Theme -eq 'System') { try { $dark = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' AppsUseLightTheme -ErrorAction Stop).AppsUseLightTheme -eq 0 } catch { } }
 if ($dark) { $d = $win.Resources['Theme.Dark']; foreach ($k in @($d.Keys)) { $win.Resources[$k] = $d[$k] } }
 $S = @{ Phase='setup'; Sources=@(); Dest=''; Plan=$null; Scan=$null; Jobs=@(); JobNo=0; Proc=$null; Log=$null; LogPath=''; Tail=''; Base=0L; Cur=0L
-        Total=0L; Mode='overwrite'; Errors=[ordered]@{}; Seen=0L; Clock=$null; Rate=New-Object Collections.Queue; KeepDiff=0L; WasCut=$false; Stopped=$false; Exit=0; Outcome='' }
+        Total=0L; Mode='overwrite'; Errors=[ordered]@{}; Seen=0L; Clock=$null; Rate=New-Object Collections.Queue; KeepDiff=0L; WasCut=$false; Stopped=$false; Exit=0; Outcome=''
+        Name=''; Fresh=$null; Count=0; CloseAfter=$false }
 
 function Show-Part([string]$Name, [bool]$On) { $ui[$Name].Visibility = if ($On) { 'Visible' } else { 'Collapsed' } }
 function Set-Phase([string]$Phase) {
@@ -678,15 +706,18 @@ function Set-Phase([string]$Phase) {
     $ui.Bar.IsIndeterminate = $Phase -in 'scan','check','tidy'
     $ui.Task.ProgressState = switch ($Phase) { 'copy' {'Normal'} 'paused' {'Paused'} 'ask' {'Paused'} 'scan' {'Indeterminate'} 'check' {'Indeterminate'} default {'None'} }
     if ($setup) {
-        # One main (blue) button at a time: the menu until it is added, then Copy.
-        $added = Test-Menu
-        $ui.MenuHead.Text = if ($added) { 'RoboPaste is in your right-click menu' } else { 'Add RoboPaste to your right-click menu' }
-        $ui.MenuText.Text = if ($added) { 'Copy files with Ctrl+C, right-click the destination folder, then choose "Paste with Robocopy". If the menu is short, click "Show more options" first.' }
+        # One main (blue) button at a time: the menu until it is added and up to date, then Copy.
+        $added = Test-Menu; $old = $added -and -not (Test-MenuCurrent); $ready = $added -and -not $old
+        $ui.MenuHead.Text = if ($old) { 'Update RoboPaste in your right-click menu' } elseif ($added) { 'RoboPaste is in your right-click menu' } else { 'Add RoboPaste to your right-click menu' }
+        $ui.MenuText.Text = if ($old) { "The right-click menu still uses an older version of RoboPaste. Update it to use this one ($ScriptVersion)." }
+                            elseif ($added) { 'Copy files with Ctrl+C, right-click the destination folder, then choose "Paste with Robocopy". If the menu is short, click "Show more options" first.' }
                             else { 'Do this once. Then copy files with Ctrl+C, right-click the destination folder and choose "Paste with Robocopy".' }
-        $ui.BtnMenu.Content = if ($added) { 'Remove from right-click menu' } else { 'Add to right-click menu' }
-        $ui.BtnMenu.Style = $win.FindResource($(if ($added) { 'Button.Secondary' } else { 'Button.Primary' }))
-        $ui.BtnStart.Style = $win.FindResource($(if ($added) { 'Button.Primary' } else { 'Button.Secondary' }))
-        $tone = if ($added) { 'Success' } else { 'Info' }
+        $ui.BtnMenu.Tag = if ($ready) { 'remove' } else { 'install' }     # what a click does: always what the button says
+        $ui.BtnMenu.Content = if ($old) { 'Update right-click menu' } elseif ($added) { 'Remove from right-click menu' } else { 'Add to right-click menu' }
+        $ui.BtnMenu.Style = $win.FindResource($(if ($ready) { 'Button.Secondary' } else { 'Button.Primary' }))
+        $ui.BtnStart.Style = $win.FindResource($(if ($ready) { 'Button.Primary' } else { 'Button.Secondary' }))
+        Show-Part 'BtnMenuRemove' $old
+        $tone = if ($old) { 'Warning' } elseif ($added) { 'Success' } else { 'Info' }
         $ui.MenuBox.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, "Brush.${tone}Bg")
         $ui.MenuBox.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, "Brush.${tone}Border")
     }
@@ -729,6 +760,8 @@ function Start-Work {
 function Complete-Scan {
     $c = $S.Scan
     if ($c.Fatal) { Stop-Work 'failed' "Could not look through the files: $($c.Fatal)"; return }
+    # Files that cannot be seen would count as new: overwritten without asking, and removed again after Cancel.
+    if ($c.DestUnreadable.Count -gt 0) { Stop-Work 'failed' 'Part of the destination could not be read, so it is not safe to copy: existing files there might be overwritten without asking. Nothing was copied.' ((@($c.DestUnreadable) | ForEach-Object { "Could not read: $_" }) -join "`n"); return }
     if ($c.DiffFiles -gt 0 -and $OnConflict -eq 'ask') {
         $ui.Head.Text = "$($c.DiffFiles) file(s) already exist and are different"
         $ui.AskText.Text = "In $($c.NewerFiles) of them your copy is newer; in $($c.DiffFiles - $c.NewerFiles) the one at the destination is newer or the same age. What should happen to the existing files? New files are copied either way. If an earlier copy was interrupted, choose Replace all."
@@ -744,12 +777,13 @@ function Start-Copy([string]$Mode) {
     $count = $c.NewFiles + $(switch ($Mode) { 'overwrite' { $c.DiffFiles } 'newer' { $c.NewerFiles } default { 0 } })
     $S.KeepDiff = $(switch ($Mode) { 'overwrite' { 0 } 'newer' { $c.DiffFiles - $c.NewerFiles } default { $c.DiffFiles } })
     $free = [RoboPaste.Native]::Free($S.Dest)
+    # New files only: a file that is replaced reuses the room of the one it replaces.
     if ($free -ge 0 -and $c.NewBytes -gt $free) { Stop-Work 'failed' ("Not enough room at the destination: {0} needed, {1} free. Nothing was copied." -f (Get-Size $c.NewBytes),(Get-Size $free)); return }
     $how = Select-Threads @(Get-Sides $S.Plan); $ui.Hint.Text = $how.Why
     $S.Jobs = @(Get-Jobs $S.Plan $Mode ($count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage) $how.Count $how.Network)
     $S.JobNo = 0; $S.Base = 0L; $S.Cur = 0L; $S.Rate.Clear(); $S.Clock = [Diagnostics.Stopwatch]::StartNew()
     $S.LogPath = Join-Path ([IO.Path]::GetTempPath()) ("RoboPaste-" + [guid]::NewGuid().ToString('N') + '.log')
-    $S.Count = $count
+    $S.Count = $count; $S.Name = ''
     $ui.Head.Text = "Copying $('{0:N0}' -f $count) file(s), $(Get-Size $S.Total)"
     [RoboPaste.Native]::KeepAwake($true)
     Set-Phase 'copy'; Start-NextJob
@@ -782,7 +816,7 @@ function Update-Copy {
     $old = $S.Rate.Peek(); $speed = if ($t - $old[0] -gt 0.4) { ($done - $old[1]) / ($t - $old[0]) } else { 0 }
     $pct = if ($S.Total -gt 0) { [Math]::Min(99.9, 100 * $done / $S.Total) } else { 0 }
     $ui.Bar.Value = $pct; $ui.Task.ProgressValue = $pct / 100
-    $ui.Left.Text = '{0:N0}%   {1:N0} MB/s' -f [Math]::Floor($pct), ($speed / 1e6)
+    $ui.Left.Text = ('{0:N0}%   {1:' + $(if ($speed -lt 1e7) { 'N1' } else { 'N0' }) + '} MB/s') -f [Math]::Floor($pct), ($speed / 1e6)
     $eta = ''
     if ($speed -gt 1e5 -and $t -gt 2) { $x = [TimeSpan]::FromSeconds(($S.Total - $done) / $speed); $eta = '   ' + $(if ($x.TotalHours -ge 1) { '{0} h {1} min left' -f [Math]::Floor($x.TotalHours), $x.Minutes } elseif ($x.TotalMinutes -ge 1) { '{0} min {1} s left' -f $x.Minutes, $x.Seconds } else { '{0} s left' -f [Math]::Ceiling($x.TotalSeconds) }) }
     $ui.Right.Text = "$(Get-Size $done) of $(Get-Size $S.Total)$eta"
@@ -795,6 +829,7 @@ function Update-Copy {
 }
 function Start-Check {
     $S.Clock.Stop(); [RoboPaste.Native]::KeepAwake($false)
+    Clear-RootAttributes $S.Plan
     $ui.Head.Text = 'Checking that everything arrived...'; $ui.Now.Text = ''
     $S.Scan = New-Scan $S.Plan (New-Object 'Collections.Generic.HashSet[string]'); Set-Phase 'check'
 }
@@ -805,15 +840,22 @@ function Complete-Check {
     foreach ($k in $S.Errors.Keys) { $list += "$k`n    $($S.Errors[$k])" }
     foreach ($m in $c.Missing) { $list += "Not there: $m" }
     if ($c.DiffFiles -gt $S.KeepDiff) { foreach ($m in $c.Differs) { $list += "Not the same: $m" } }
-    foreach ($m in $c.Unreadable) { $list += "Could not open: $m" }
-    if ($bad -eq 0 -and $c.Unreadable.Count -eq 0 -and $S.Exit -lt 8 -and -not $c.Fatal) {
+    $shut = $c.Unreadable     # both sides: what is in DestUnreadable is in here too
+    foreach ($m in $shut) { $list += "Could not open: $m" }
+    if ($bad -eq 0 -and $shut.Count -eq 0 -and $S.Exit -lt 8 -and -not $c.Fatal) {
         $speed = if ($S.Total -gt 1e7) { ", $([Math]::Round($S.Total/1e6/$sec)) MB/s" } else { '' }
         $msg = if ($S.Count -eq 0) { 'Nothing needed copying: every file was already there.' } else { "$('{0:N0}' -f $S.Count) file(s), $(Get-Size $S.Total) in $([Math]::Round($sec,1)) s$speed. Every file is there with the right size and date." }
         if ($S.KeepDiff -gt 0) { $msg += " $($S.KeepDiff) existing file(s) were left as they were." }
         if ($c.Links -gt 0) { $msg += " $($c.Links) link(s) or junction(s) were skipped." }
         Stop-Work 'ok' $msg
     } else {
-        Stop-Work 'problems' ("$bad file(s) did not copy" + $(if ($c.Unreadable.Count) { " and $($c.Unreadable.Count) folder(s) or file(s) could not be opened" } else { '' }) + '. The rest is there. Paste again to retry (choose Replace all if it asks).') ($list -join "`n")
+        $retry = ' Paste again to retry (choose Replace all if it asks).'
+        $msg = if ($c.Fatal) { "The copying ended, but the check afterwards did not finish, so some files may be missing: $($c.Fatal)$retry" }
+               elseif ($bad -gt 0 -and $shut.Count) { "$bad file(s) did not copy, and $($shut.Count) folder(s) or file(s) could not be opened, so anything inside them may be missing too. The rest is there.$retry" }
+               elseif ($bad -gt 0) { "$bad file(s) did not copy. The rest is there.$retry" }
+               elseif ($shut.Count) { "$($shut.Count) folder(s) or file(s) could not be opened, so anything inside them may be missing. The rest is there.$retry" }
+               else { "Robocopy reported a problem (code $($S.Exit)), but every file is there with the right size and date." + $(if ($S.KeepDiff -gt 0) { " $($S.KeepDiff) existing file(s) were left as they were." } else { '' }) }
+        Stop-Work 'problems' $msg ($list -join "`n")
     }
 }
 function Stop-Work([string]$Outcome, [string]$Message, [string]$Details = '') {
@@ -832,7 +874,7 @@ function Stop-Copy {
         # Only the robocopy this window started. Kill works on a paused one too.
         if (-not $S.Proc.HasExited) { try { $S.Proc.Kill(); [void]$S.Proc.WaitForExit(5000) } catch { } }
         $S.Proc.Dispose(); $S.Proc = $null
-$ui.Head.Text = 'Cancelling, removing unfinished files...'; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
+        $ui.Head.Text = 'Cancelling, removing unfinished files...'; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
         [RoboPaste.Native]::KeepAwake($false); Close-Log
         $S.Scan = New-Scan $S.Plan $S.Fresh; Set-Phase 'tidy'
     } elseif ($S.Phase -eq 'check') { Stop-Work 'stopped' 'The copying itself had finished; only the check afterwards was cancelled.' }
@@ -841,6 +883,7 @@ $ui.Head.Text = 'Cancelling, removing unfinished files...'; $ui.Left.Text=''; $u
 
 function Complete-Tidy {
     # Only files that did not exist before this copy AND are not equal to their source.
+    Clear-RootAttributes $S.Plan
     $left = @(); $gone = 0
     foreach ($f in $S.Scan.Unfinished) { if ([RoboPaste.Native]::DeleteFile($f)) { $gone++ } else { $left += "Unfinished, could not be removed: $f" } }
     $msg = "$($S.Scan.SameFiles) file(s) are at the destination, complete."
@@ -857,19 +900,19 @@ $ui.BtnStart.Add_Click({ Start-Work })
 $ui.BtnOver.Add_Click({ Start-Copy 'overwrite' }); $ui.BtnNewer.Add_Click({ Start-Copy 'newer' }); $ui.BtnSkip.Add_Click({ Start-Copy 'skip' })
 $ui.BtnPause.Add_Click({
     if (-not $S.Proc) { return }
-    if ($S.Phase -eq 'copy') { if ([RoboPaste.Native]::Suspend($S.Proc.Handle)) { $S.Clock.Stop(); Set-Phase 'paused'; $ui.Left.Text = 'Paused' } }
-    elseif ([RoboPaste.Native]::Resume($S.Proc.Handle)) { $S.Rate.Clear(); $S.Clock.Start(); Set-Phase 'copy' }
+    if ($S.Phase -eq 'copy') { if ([RoboPaste.Native]::Suspend($S.Proc.Handle)) { [RoboPaste.Native]::KeepAwake($false); $S.Clock.Stop(); Set-Phase 'paused'; $ui.Left.Text = 'Paused' } }
+    elseif ([RoboPaste.Native]::Resume($S.Proc.Handle)) { [RoboPaste.Native]::KeepAwake($true); $S.Rate.Clear(); $S.Clock.Start(); Set-Phase 'copy' }
 })
 $ui.BtnCopyText.Add_Click({ try { [Windows.Forms.Clipboard]::SetText($ui.Note.Text + "`r`n" + $ui.Details.Text) } catch { } })
 $ui.BtnOpen.Add_Click({ Start-Process explorer.exe -ArgumentList ('"' + $S.Dest + '"') })
 $ui.BtnClose.Add_Click({ if ($S.Phase -in 'scan','ask','copy','paused','check') { Stop-Copy } else { $win.Close() } })
-$ui.BtnMenu.Add_Click({
-    try {
-        if (Test-Menu) { Uninstall-Menu; Set-Note '' }
-        else { Install-Menu; Set-Note '' }
-    } catch { Set-Note "That did not work: $($_.Exception.Message)" 'Danger' }
+function Update-Menu([string]$Action) {
+    try { if ($Action -eq 'remove') { Uninstall-Menu } else { Install-Menu }; Set-Note '' }
+    catch { Set-Note "That did not work: $($_.Exception.Message)" 'Danger' }
     Set-Phase 'setup'
-})
+}
+$ui.BtnMenu.Add_Click({ Update-Menu $ui.BtnMenu.Tag })
+$ui.BtnMenuRemove.Add_Click({ Update-Menu 'remove' })
 $win.Add_DragOver({ param($o,$e) $e.Effects = if ($S.Phase -eq 'setup' -and $e.Data.GetDataPresent('FileDrop')) { 'Copy' } else { 'None' }; $e.Handled = $true })
 $win.Add_Drop({ param($o,$e) if ($S.Phase -eq 'setup') { $S.Sources = @($e.Data.GetData('FileDrop')); $S.WasCut=$false; Show-Paths } })
 $win.Add_Closing({ param($o,$e)

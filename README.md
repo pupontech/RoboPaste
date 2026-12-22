@@ -24,12 +24,14 @@ Windows 11, no administrator password required. Not tested on Windows 10.
 
 ## Setup
 
-1. Download the zip from the [Releases page](../../releases/latest) (or clone this repo).
+1. Download the [zip](https://github.com/pupontech/RoboPaste/archive/refs/heads/main.zip) (or clone this repo).
 2. Right-click the zip and choose **Extract All**.
 3. Open the extracted folder and double-click **START HERE.bat**.
 4. Click **Add to right-click menu**.
 
 ![The RoboPaste setup window with the Add to right-click menu button highlighted](screenshots/setup.png)
+
+To update later, download the new zip, extract it, open **START HERE.bat**, and click **Update right-click menu**.
 
 ## Everyday use
 

@@ -1,0 +1,8 @@
+# Text files are detected automatically and stored with LF.
+* text=auto
+
+# Windows scripts need CRLF, including in the GitHub "Download ZIP" archive.
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+*.png binary
