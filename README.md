@@ -1,6 +1,6 @@
 # RoboPaste
 
-RoboPaste puts a simple copy window on top of Windows `robocopy`. Copy files in Explorer with **Ctrl+C**, right-click the destination folder, and choose **Paste with Robocopy**. It shows progress and speed, asks before overwriting changed files, and checks that every file arrived with the right size and date.
+RoboPaste puts a simple copy window on top of Windows `robocopy`. Copy files in Explorer with **Ctrl+C** (or cut them with **Ctrl+X**), right-click the destination folder, and choose **Paste with Robocopy**. It shows progress and speed, asks before overwriting changed files, and checks that every file arrived with the right size and date.
 
 ![The RoboPaste window copying 30 files with progress bar, speed, and time remaining](screenshots/main.png)
 
@@ -16,7 +16,7 @@ Before starting a copy, RoboPaste checks what kind of storage sits on both the s
 
 Hard drives and flash sticks slow down when eight transfers fight over the same disk, so RoboPaste drops to one file at a time (`/MT:1`). SSDs and network shares run eight files at once (`/MT:8`) to keep throughput high. When either side is a network share, retries increase to `/R:5 /W:5` to ride out short Wi-Fi or SMB drops, and `/J` is turned off so Windows keeps SMB caching active. When either side is a FAT or FAT32 stick, RoboPaste adds `/DST`, so a one-hour difference caused by daylight saving time does not make a file look changed.
 
-Base flags used on every copy: `/E /COPY:DAT /DCOPY:DAT /FFT /XJ`. RoboPaste never runs `/MIR`, `/PURGE`, or `/MOVE`, and pressing **Ctrl+X** (Cut) is still treated as a copy.
+Base flags used on every copy: `/E /COPY:DAT /DCOPY:DAT /FFT /XJ`. RoboPaste never runs `/MIR`, `/PURGE`, or `/MOVE`. A cut (**Ctrl+X**) is copied the same way, and RoboPaste removes the originals itself afterwards (see [Cut and paste](#cut-and-paste)).
 
 ## Requirements
 
@@ -42,6 +42,23 @@ To update later, download the new zip, extract it, and open **START HERE.bat**. 
 You can also open **START HERE.bat** directly and pick or drag-and-drop files in the window. When the copy finishes, RoboPaste compares file sizes and timestamps at the destination and reports **Copy finished**.
 
 ![The RoboPaste window showing Copy finished after verifying all files](screenshots/finished.png)
+
+## Cut and paste
+
+Press **Ctrl+X** instead of **Ctrl+C** and the paste becomes a move. The window says **Moving** and ends with **Move finished**.
+
+- **Same drive:** Windows renames the files, so nothing is copied and the move takes no time. This applies to items whose name is still free at the destination.
+- **Another drive, or a folder that already exists there:** RoboPaste copies, checks every file, and only then removes the originals. Each original is compared with its copy once more right before it is removed.
+
+An original stays where it is when:
+
+- the copy had any problem (then nothing at all is removed),
+- you chose to keep a different file that was already at the destination,
+- the file changed after it was copied,
+- it is a link or junction, which RoboPaste does not copy,
+- both paths lead to the same folder, for example a mapped drive and its share name.
+
+Cancelling a move never removes an original that was not copied and checked. Files picked or dropped in the window are always copied, never moved.
 
 ## Existing files
 
