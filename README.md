@@ -14,7 +14,7 @@ Before starting a copy, RoboPaste checks what kind of storage sits on both the s
 | Either side is an HDD, USB stick, or SD card | `/MT:1` | `/R:2 /W:2` | On when local and average file size is 8 MB or larger |
 | Either side is a network share (UNC or mapped drive) | `/MT:8` (`/MT:1` if the other side is HDD/USB) | `/R:5 /W:5` | Off |
 
-Hard drives and flash sticks slow down when eight transfers fight over the same disk, so RoboPaste drops to one file at a time (`/MT:1`). SSDs and network shares run eight files at once (`/MT:8`) to keep throughput high. When either side is a network share, retries increase to `/R:5 /W:5` to ride out short Wi-Fi or SMB drops, and `/J` is turned off so Windows keeps SMB caching active.
+Hard drives and flash sticks slow down when eight transfers fight over the same disk, so RoboPaste drops to one file at a time (`/MT:1`). SSDs and network shares run eight files at once (`/MT:8`) to keep throughput high. When either side is a network share, retries increase to `/R:5 /W:5` to ride out short Wi-Fi or SMB drops, and `/J` is turned off so Windows keeps SMB caching active. When either side is a FAT or FAT32 stick, RoboPaste adds `/DST`, so a one-hour difference caused by daylight saving time does not make a file look changed.
 
 Base flags used on every copy: `/E /COPY:DAT /DCOPY:DAT /FFT /XJ`. RoboPaste never runs `/MIR`, `/PURGE`, or `/MOVE`, and pressing **Ctrl+X** (Cut) is still treated as a copy.
 
@@ -24,14 +24,14 @@ Windows 11, no administrator password required. Not tested on Windows 10.
 
 ## Setup
 
-1. Download the [zip](https://github.com/pupontech/RoboPaste/archive/refs/heads/main.zip) (or clone this repo).
+1. Download the zip from the [latest release](https://github.com/pupontech/RoboPaste/releases/latest) (or clone this repo).
 2. Right-click the zip and choose **Extract All**.
 3. Open the extracted folder and double-click **START HERE.bat**.
 4. Click **Add to right-click menu**.
 
 ![The RoboPaste setup window with the Add to right-click menu button highlighted](screenshots/setup.png)
 
-To update later, download the new zip, extract it, open **START HERE.bat**, and click **Update right-click menu**.
+To update later, download the new zip, extract it, and open **START HERE.bat**. It replaces the older copy in the right-click menu by itself. The version number is shown at the top of the window.
 
 ## Everyday use
 
@@ -51,9 +51,15 @@ If a file already exists at the destination and differs in size or timestamp, Ro
 
 If a transfer gets cut off by a power loss or dropped connection, paste again and choose **Replace all**. Clicking **Cancel** during a copy deletes only unfinished files that the current run created.
 
+## If nothing happens
+
+Open **START HERE.bat**. If a company policy blocks PowerShell scripts, or PowerShell itself is blocked, its window says so and what to do about it. If RoboPaste fails while it is starting, an error box shows the reason.
+
+An antivirus program can also block RoboPaste, because it runs PowerShell without a console window. If START HERE works but the right-click menu does nothing, check your antivirus history and allow RoboPaste there.
+
 ## Uninstall
 
-Open **START HERE.bat**, click **Remove from right-click menu**, and delete the folder. The menu entry is installed per user under `%LOCALAPPDATA%\RIT-RoboPaste`.
+Open **START HERE.bat**, click **Remove from right-click menu**, and delete the folder. RoboPaste keeps its files per user under `%LOCALAPPDATA%\RIT-RoboPaste`. Removing it from the menu deletes them, and the folder too if nothing else is in it.
 
 ## License
 

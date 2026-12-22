@@ -21,8 +21,8 @@ function New-File([string]$Path, [string]$Text, [datetime]$Time) {
     [IO.File]::WriteAllText($Path, $Text); [IO.File]::SetLastWriteTimeUtc($Path, $Time)
 }
 function New-Item1([string]$From, [string]$To, [bool]$IsDir, [bool]$Root = $false) { [pscustomobject]@{ Source=$From; Target=$To; IsDir=$IsDir; Root=$Root; Leaf=[IO.Path]::GetFileName($To) } }
-function Invoke-Jobs($Plan, [string]$How) {
-    foreach ($job in @(Get-Jobs $Plan $How $false 1)) {
+function Invoke-Jobs($Plan, [string]$How, [bool]$Dst = $false) {
+    foreach ($job in @(Get-Jobs $Plan $How $false 1 $false $Dst)) {
         $p = Start-Process robocopy.exe -ArgumentList $job -Wait -PassThru -WindowStyle Hidden
         if ($p.ExitCode -ge 8) { throw "robocopy exit code $($p.ExitCode): $job" }
     }
@@ -116,6 +116,82 @@ try {
             Assert "$($m[0]): never mirrors, purges or moves" ($job -notmatch '/(MIR|PURGE|MOVE?)\b' -and $job -match '/COPY:DAT /DCOPY:DAT' -and $job -match '/FFT') $job
         }
     }
+
+    # --- extra room needed when existing files are replaced ---
+    $from = "$work\grow\src\Set"; $to = "$work\grow\dst"
+    # name, source size, destination size, source age against the destination in seconds
+    foreach ($c in @('newer-bigger.txt',100,40,3600), @('newer-smaller.txt',10,50,3600), @('older-bigger.txt',70,50,-3600), @('same.txt',30,30,0)) {
+        New-File "$from\$($c[0])" ('s' * $c[1]) $base.AddSeconds($c[3]); New-File "$to\Set\$($c[0])" ('d' * $c[2]) $base
+    }
+    New-File "$from\new.txt" ('s' * 500) $base
+    $scan = Wait-Scan (New-Scan (Get-Plan @($from) $to))
+    Assert 'room: DiffGrow = 60 + 0 + 20' ($scan.DiffGrow -eq 80) $scan.DiffGrow
+    Assert 'room: NewerGrow = 60 + 0' ($scan.NewerGrow -eq 60) $scan.NewerGrow
+    Assert 'room: new files are in NewBytes only' ($scan.NewBytes -eq 500) $scan.NewBytes
+
+    # --- a folder against a file of the same name, below the top level ---
+    $from = "$work\clash\src\Set"; $to = "$work\clash\dst"
+    New-File "$from\sub\thing\deep\in.txt" 'SOURCE' $base; New-File "$to\Set\sub\thing" 'A FILE' $base
+    New-File "$from\sub\name" 'SOURCE' $base;              New-File "$to\Set\sub\name\kept.txt" 'KEPT' $base
+    New-File "$from\sub\ok.txt" 'SOURCE' $base
+    $want = @("$to\Set\sub\name  (a folder is in the way of this file)", "$to\Set\sub\thing  (a file is in the way of this folder)")
+    $plan = Get-Plan @($from) $to; $before = New-Object 'Collections.Generic.HashSet[string]'
+    foreach ($x in 'name','thing','thing\deep\in.txt') { [void]$before.Add("$to\Set\sub\$x") }
+    foreach ($dst in $false, $true) {
+        $scan = Wait-Scan (New-Scan $plan $null $dst); $t = "clash (Dst $dst)"
+        Assert "${t}: both kinds are in Clashes" ((@($scan.Clashes | Sort-Object) -join '|') -eq ($want -join '|')) (@($scan.Clashes) -join '; ')
+        Assert "${t}: only the ordinary new file is in Fresh and Missing" ($scan.Fresh.Count -eq 1 -and $scan.Fresh.Contains("$to\Set\sub\ok.txt") -and $scan.Missing.Count -eq 1) (@($scan.Fresh) -join '; ')
+        Assert "${t}: nothing unreadable or different" ($scan.DestUnreadable.Count -eq 0 -and $scan.Unreadable.Count -eq 0 -and $scan.Differs.Count -eq 0)
+        Assert "${t}: clashing items are in no count" ($scan.Files -eq 1 -and $scan.Bytes -eq 6 -and $scan.NewFiles -eq 1 -and $scan.DiffFiles -eq 0 -and $scan.SameFiles -eq 0) "$($scan.Files) $($scan.NewFiles) $($scan.DiffFiles) $($scan.SameFiles)"
+        $scan = Wait-Scan (New-Scan $plan $before $dst)
+        Assert "${t}: after Cancel nothing clashing is up for removal" ($scan.Unfinished.Count -eq 0 -and $scan.Clashes.Count -eq 2) (@($scan.Unfinished) -join '; ')
+    }
+    $scan = Wait-Scan (New-Scan @{ Dest="$to\Set\sub"; Items=@(New-Item1 "$from\sub\name" "$to\Set\sub\name" $false) })
+    Assert 'clash, single file: is in Clashes and nowhere else' ($scan.Clashes.Count -eq 1 -and $scan.Clashes[0] -eq $want[0] -and $scan.Files -eq 0 -and $scan.DiffFiles -eq 0 -and $scan.Fresh.Count -eq 0) (@($scan.Clashes) -join '; ')
+
+    # --- /DST: the scan predicts exactly what robocopy replaces, file by file, in every mode ---
+    $plan = @{ Error=''; Dest='C:\To'; Items=@((New-Item1 'C:\From\Set' 'C:\To\Set' $true), (New-Item1 'C:\From\a.txt' 'C:\To\a.txt' $false)) }
+    foreach ($m in 'overwrite','newer','skip') {
+        Assert "${m}: /DST in every job when asked" (@(Get-Jobs $plan $m $false 1 $false $true | Where-Object { $_ -match ' /DST(\s|$)' }).Count -eq 2)
+        Assert "${m}: no /DST otherwise" (@(Get-Jobs $plan $m $false 1 $false | Where-Object { $_ -match '/DST' }).Count -eq 0)
+    }
+    $ages = @(0) + @(foreach ($x in 1, 2, 3, 1800, 3597, 3598, 3600, 3602, 3603, 3605, 7200) { $x; -$x })
+    foreach ($dst in $true, $false) { foreach ($m in 'overwrite','newer','skip') {
+        $from = "$work\dst-$m-$dst\src"; $to = "$work\dst-$m-$dst\dst"; $wrong = @(); $sum = @{ Same=0; Diff=0; Newer=0; Replaced=0 }
+        $names = foreach ($a in $ages) { foreach ($big in $true, $false) {
+            $n = "$a-$big.txt"; $n; New-File "$to\Set\$n" 'DEST' $base; New-File "$from\Set\$n" $(if ($big) { 'SOURCE-LONGER' } else { 'SRC!' }) $base.AddSeconds($a) } }
+        $plan = Get-Plan @("$from\Set") $to; $all = Wait-Scan (New-Scan $plan $null $dst)
+        $expect = @{}     # per file, from a scan of that file alone
+        foreach ($n in $names) {
+            $one = Wait-Scan (New-Scan @{ Dest="$to\Set"; Items=@(New-Item1 "$from\Set\$n" "$to\Set\$n" $false) } $null $dst)
+            $expect[$n] = switch ($m) { 'overwrite' { $one.DiffFiles -eq 1 } 'newer' { $one.NewerFiles -eq 1 } default { $false } }
+            $sum.Same += $one.SameFiles; $sum.Diff += $one.DiffFiles; $sum.Newer += $one.NewerFiles
+        }
+        Invoke-Jobs $plan $m $dst
+        foreach ($n in $names) {
+            $replaced = [IO.File]::ReadAllText("$to\Set\$n") -ne 'DEST'; if ($replaced) { $sum.Replaced++ }
+            if ($replaced -ne $expect[$n]) { $wrong += "$n replaced=$replaced" }
+        }
+        $t = "Dst $dst, $m"; $count = switch ($m) { 'overwrite' { $all.DiffFiles } 'newer' { $all.NewerFiles } default { 0 } }
+        Assert "${t}: robocopy replaces exactly the predicted files, of $($names.Count)" ($wrong.Count -eq 0) ($wrong -join '; ')
+        Assert "${t}: and as many as the scan counted ($count)" ($sum.Replaced -eq $count) $sum.Replaced
+        Assert "${t}: folder scan and single-file scans agree" ($all.SameFiles -eq $sum.Same -and $all.DiffFiles -eq $sum.Diff -and $all.NewerFiles -eq $sum.Newer) "$($all.SameFiles) $($all.DiffFiles) $($all.NewerFiles)"
+        # Equal times: 0, 1, 2 s either way (5 ages); with /DST also 3598, 3600, 3602 s either way (6 more).
+        Assert "${t}: same = $(if ($dst) { 11 } else { 5 })" ($all.SameFiles -eq $(if ($dst) { 11 } else { 5 })) $all.SameFiles
+    } }
+    # An unfinished file has full size and the time "now": one hour after its source it must not pass as complete.
+    New-File "$work\cut\src\a.txt" 'SRC!' $base; New-File "$work\cut\dst\a.txt" 'HALF' $base.AddSeconds(3600)
+    $before = New-Object 'Collections.Generic.HashSet[string]'; [void]$before.Add("$work\cut\dst\a.txt")
+    $scan = Wait-Scan (New-Scan (Get-Plan @("$work\cut\src\a.txt") "$work\cut\dst") $before $true)
+    Assert 'Dst, after Cancel: a file this copy created, one hour off, is unfinished' ($scan.Unfinished.Count -eq 1 -and $scan.SameFiles -eq 0) "$($scan.Unfinished.Count) $($scan.SameFiles)"
+    [IO.File]::SetLastWriteTimeUtc("$work\cut\dst\a.txt", $base.AddSeconds(2))
+    $scan = Wait-Scan (New-Scan (Get-Plan @("$work\cut\src\a.txt") "$work\cut\dst") $before $true)
+    Assert 'Dst, after Cancel: a file this copy finished is left alone' ($scan.Unfinished.Count -eq 0 -and $scan.SameFiles -eq 1) "$($scan.Unfinished.Count) $($scan.SameFiles)"
+
+    # --- FAT detection (no FAT volume to test a true answer with) ---
+    Assert 'IsFat: temp folder, network path and nonsense are not FAT' (-not [RoboPaste.Drive]::IsFat($work) -and -not [RoboPaste.Drive]::IsFat('\\server\share\x') -and -not [RoboPaste.Drive]::IsFat('?:\x'))
+    $sides = @(Get-Sides (Get-Plan @("$work\cut\src\a.txt") "$work\cut\dst"))
+    Assert 'Get-Sides: every side has Name, Kind and a true/false Fat' ($sides.Count -eq 2 -and @($sides | Where-Object { $_.Name -and $_.Kind -and $_.Fat -is [bool] -and -not $_.Fat }).Count -eq 2)
 } catch { $failed++; "FAIL  stopped by an error: $($_.Exception.Message)"; $_.ScriptStackTrace
 } finally {
     foreach ($d in $denied) { if ([IO.Directory]::Exists($d)) { [void](icacls.exe $d /remove:d $env:USERNAME) } }

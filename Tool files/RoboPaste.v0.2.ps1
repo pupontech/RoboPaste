@@ -23,17 +23,31 @@ param(
     [string]$ResultFile,      # tests: write the outcome as JSON and close
     [string]$ShotFile         # tests: save a picture of the window at the end
 )
-$ScriptVersion = 'v2026-12-22.6'
+function Show-StartError($Err) {
+    # The console is hidden, so without this a failure before the window opens looks as if nothing happened.
+    # Has to work when Windows blocks Add-Type, WPF and .NET calls: each way of telling the user falls back to the next.
+    $say = if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { 'This PC only allows approved scripts, so RoboPaste cannot run here. Ask whoever manages this PC to allow it.' } else { 'RoboPaste ran into a problem and has to stop.' }
+    $why = "$($Err.Exception.Message)"; $log = "$env:TEMP\RoboPaste-error.log"
+    try { Add-Content -LiteralPath $log -Encoding UTF8 -ErrorAction Stop -Value ("$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $ScriptVersion line $($Err.InvocationInfo.ScriptLineNumber): $say $why" -replace '\s+', ' ') } catch { $log = '' }
+    $text = "$say`n`nTechnical detail: $why" + $(if ($log) { "`n`nThis was also written to:`n$log" } else { '' })
+    try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop; [void][System.Windows.Forms.MessageBox]::Show((New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }), $text, 'RoboPaste', 'OK', 'Error'); return } catch { }
+    try { [void](New-Object -ComObject WScript.Shell -ErrorAction Stop).Popup($text, 0, 'RoboPaste', 0x40010); return } catch { }
+    if ($log) { try { Start-Process notepad.exe -ArgumentList "`"$log`"" } catch { } }
+}
+# Any error that stops the script ends up here. Tests get the plain error instead of a box.
+trap { if ($LibOnly -or $ResultFile) { break }; Show-StartError $_; exit 1 }
+
+$ScriptVersion = 'v0.2'
 $Threads = 8                  # files at once; 1 when either side is a hard drive or a USB stick / SD card
 $BigFileAverage = 8MB         # average file size from which unbuffered copying (/J) is used
-$AppDir = Join-Path $env:LOCALAPPDATA 'RIT-RoboPaste'
+$AppDir = if ($env:ROBOPASTE_APPDIR) { $env:ROBOPASTE_APPDIR } else { Join-Path $env:LOCALAPPDATA 'RIT-RoboPaste' }   # the variable is for tests
 $ScriptPath = $PSCommandPath
 $MenuKeys = 'Software\Classes\Directory\Background\shell\RIT.RoboPaste',
             'Software\Classes\Directory\shell\RIT.RoboPaste',
             'Software\Classes\Drive\shell\RIT.RoboPaste'
 
 if (-not ('RoboPaste.Scan' -as [type])) {
-Add-Type -TypeDefinition @'
+$Code = @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -54,12 +68,15 @@ namespace RoboPaste {
     static readonly IntPtr Bad = new IntPtr(-1);
 
     public long Files, Bytes, NewFiles, NewBytes, SameFiles, DiffFiles, DiffBytes, NewerFiles, NewerBytes, Links;
+    public long DiffGrow, NewerGrow;                                  // extra room needed when those files are replaced
     public volatile bool Done, Cancel;
+    public bool Dst;                                                  // set before Start: robocopy gets /DST too
     public string Fatal;
     public readonly List<string> Missing = new List<string>();
     public readonly List<string> Differs = new List<string>();
     public readonly List<string> Unreadable = new List<string>();
     public readonly List<string> DestUnreadable = new List<string>(); // destination side only: what is there is unknown, not empty
+    public readonly List<string> Clashes = new List<string>();        // folder against file of the same name; in no other list or count
     public readonly HashSet<string> Fresh = new HashSet<string>(StringComparer.OrdinalIgnoreCase);  // was not there before
     public HashSet<string> Before;                                    // set after Cancel: Fresh of the first look
     public readonly List<string> Unfinished = new List<string>();     // in Before, there now, and not equal to the source
@@ -116,6 +133,7 @@ namespace RoboPaste {
         FindData o = new FindData(); bool has = there != null && there.TryGetValue(f.Name, out o);
         if ((f.Attr & 0x10) != 0) {
           if (root && (f.Name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase) || f.Name.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase))) continue;
+          if (has && (o.Attr & 0x10) == 0) { Clashes.Add(Join(d, f.Name) + "  (a file is in the way of this folder)"); continue; }
           Walk(Join(s, f.Name), Join(d, f.Name), has, false, unknown);
         } else Count(f, has, o, Join(d, f.Name), unknown);
       }
@@ -131,15 +149,22 @@ namespace RoboPaste {
       Count(f, has, o, d, unknown);
     }
     void Count(FindData f, bool has, FindData o, string where, bool unknown) {
+      if (has && (o.Attr & 0x10) != 0) { Clashes.Add(where + "  (a folder is in the way of this file)"); return; }
       long z = Size(f); Files++; Bytes += z;
       if (unknown) return;                                            // neither new nor existing: never in Fresh
       if (!has) { NewFiles++; NewBytes += z; if (Before == null) Fresh.Add(where); if (Missing.Count < 200) Missing.Add(where); return; }
-      // Same rule as robocopy /FFT: equal size, and times within two seconds.
-      if ((o.Attr & 0x10) == 0 && Size(o) == z && Math.Abs(Time(f) - Time(o)) <= 20000000) { SameFiles++; return; }
-      if (Before != null && (o.Attr & 0x10) == 0 && Before.Contains(where)) Unfinished.Add(where);
-      DiffFiles++; DiffBytes += z; if (Differs.Count < 200) Differs.Add(where);
-      // Same rule as robocopy /XO /XC /FFT: newer only when more than two seconds newer.
-      if (Time(f) - Time(o) > 20000000) { NewerFiles++; NewerBytes += z; }
+      bool ours = Before != null && Before.Contains(where);
+      // Same rule as robocopy /FFT: times within two seconds are equal. With /DST also one hour apart, give or take
+      // two seconds, either way. Not for files this copy created: an unfinished one has full size and the time "now",
+      // so for a source saved an hour ago it would pass as complete.
+      long late = Time(f) - Time(o), off = Math.Abs(late);
+      bool sameTime = off <= 20000000 || (Dst && !ours && Math.Abs(off - 36000000000) <= 20000000);
+      if (Size(o) == z && sameTime) { SameFiles++; return; }
+      if (ours) Unfinished.Add(where);
+      long grow = Math.Max(0, z - Size(o));
+      DiffFiles++; DiffBytes += z; DiffGrow += grow; if (Differs.Count < 200) Differs.Add(where);
+      // Same rule as robocopy /XO /XC: newer only when the time is not equal and later.
+      if (!sameTime && late > 0) { NewerFiles++; NewerBytes += z; NewerGrow += grow; }
     }
   }
   // What a folder is stored on: network, ssd, hdd, usb or unknown. Only asks Windows; no admin, reads no data.
@@ -151,6 +176,14 @@ namespace RoboPaste {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool GetVolumePathNameW(string p, System.Text.StringBuilder b, int n);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool GetVolumeNameForVolumeMountPointW(string p, System.Text.StringBuilder b, int n);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern uint GetDriveTypeW(string p);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool GetVolumeInformationW(string p, IntPtr name, int nl, IntPtr serial, IntPtr max, IntPtr flags, System.Text.StringBuilder fs, int fl);
+    // FAT and FAT32 keep local time, so after a clock change every file there looks one hour off. exFAT and NTFS do not.
+    public static bool IsFat(string path) {
+      System.Text.StringBuilder root = new System.Text.StringBuilder(1024), fs = new System.Text.StringBuilder(64);
+      if (path.StartsWith(@"\\") || !GetVolumePathNameW(path, root, 1024) || GetDriveTypeW(root.ToString()) == 4) return false;
+      if (!GetVolumeInformationW(root.ToString(), IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, fs, 64)) return false;
+      string n = fs.ToString().ToUpperInvariant(); return n == "FAT" || n == "FAT32";
+    }
     static byte[] Ask(IntPtr h, int id, int size) {
       Query q = new Query(); q.Id = id; byte[] o = new byte[size]; int got;
       return DeviceIoControl(h, 0x2D1400, ref q, 12, o, size, out got, IntPtr.Zero) && got >= 9 ? o : null;
@@ -192,9 +225,97 @@ namespace RoboPaste {
     public static bool Resume(IntPtr h) { return NtResumeProcess(h) == 0; }
     public static void KeepAwake(bool on) { SetThreadExecutionState(on ? 0x80000001 : 0x80000000); }
     public static long Free(string p) { ulong f, t, a; return GetDiskFreeSpaceExW(p.EndsWith("\\") ? p : p + "\\", out f, out t, out a) ? (long)f : -1; }
+
+    // Windows ends every process in this job when the last handle to the job closes. Only this process has one, so
+    // the robocopy it started goes away with it, also when it is killed.
+    [StructLayout(LayoutKind.Sequential)] struct JobLimits {
+      public long ProcTime, JobTime; public uint Flags; public UIntPtr MinSet, MaxSet; public uint Active; public UIntPtr Affinity; public uint Priority, Sched;
+      public Io Used; public UIntPtr ProcMem, JobMem, PeakProc, PeakJob;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObjectW(IntPtr security, string name);
+    [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, ref JobLimits l, int size);
+    [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    static readonly object JobLock = new object();
+    static IntPtr job;                                                // never closed on purpose
+    public static bool KillWithMe(IntPtr processHandle) {
+      try {
+        lock (JobLock) {
+          if (job == IntPtr.Zero) {
+            IntPtr j = CreateJobObjectW(IntPtr.Zero, null); if (j == IntPtr.Zero) return false;
+            JobLimits l = new JobLimits(); l.Flags = 0x2000;          // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if (!SetInformationJobObject(j, 9, ref l, Marshal.SizeOf(typeof(JobLimits)))) { CloseHandle(j); return false; }
+            job = j;
+          }
+          return AssignProcessToJobObject(job, processHandle);
+        }
+      } catch { return false; }
+    }
+
+    // The command line of the process that started this one, exactly as it was given. '' when it cannot be read.
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int kind, IntPtr b, int size, out int got);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int id);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    public static string ParentCommand() {
+      const int Room = 70000;                                         // the longest command line is 32767 characters
+      IntPtr b = IntPtr.Zero, h = IntPtr.Zero; int got;
+      try {
+        b = Marshal.AllocHGlobal(Room);
+        if (NtQueryInformationProcess(GetCurrentProcess(), 0, b, 6 * IntPtr.Size, out got) != 0) return "";
+        h = OpenProcess(0x1000, false, Marshal.ReadIntPtr(b, 5 * IntPtr.Size).ToInt32());
+        if (h == IntPtr.Zero || NtQueryInformationProcess(h, 60, b, Room, out got) != 0) return "";
+        return Marshal.PtrToStringUni(Marshal.ReadIntPtr(b, IntPtr.Size), (ushort)Marshal.ReadInt16(b) / 2);
+      } catch { return ""; }
+      finally { if (h != IntPtr.Zero) CloseHandle(h); if (b != IntPtr.Zero) Marshal.FreeHGlobal(b); }
+    }
+
+    // Started through conhost, Windows does not see our window as the answer to the click and leaves the keyboard focus where
+    // it was. Takes it over from the window that was in front at the start, but not when the user has gone elsewhere since.
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr w);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr w);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, IntPtr pid);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool on);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    public static void TakeFront(IntPtr mine, IntPtr from) {
+      IntPtr now = GetForegroundWindow();
+      if (now == mine || (now != from && IsWindow(from))) return;
+      uint me = GetCurrentThreadId(), other = now == IntPtr.Zero ? 0 : GetWindowThreadProcessId(now, IntPtr.Zero);
+      bool on = other != 0 && other != me && AttachThreadInput(me, other, true);
+      SetForegroundWindow(mine);
+      if (on) AttachThreadInput(me, other, false);
+    }
+  }
+  public static class Dpi {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
   }
 }
 '@
+# Compiling takes most of a second, so the result is kept in $AppDir under a name that changes with the code. It is
+# loaded from memory, which leaves the file free to be deleted. Whatever goes wrong here, the plain compile below still works.
+# Not for tests (unless they chose the folder themselves) and not when uninstalling: neither should leave files behind.
+if (-not $LibOnly -and -not $Uninstall -and ($env:ROBOPASTE_APPDIR -or -not $ResultFile)) {
+    $tmp = ''
+    try {
+        $sha = New-Object Security.Cryptography.SHA256CryptoServiceProvider
+        $dll = Join-Path $AppDir ('RoboPaste.' + [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Code)), 0, 8).Replace('-','').ToLowerInvariant() + '.dll')
+        if ([IO.File]::Exists($dll)) { try { [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($dll)) } catch { } }
+        if (-not ('RoboPaste.Scan' -as [type])) {
+            [void][IO.Directory]::CreateDirectory($AppDir)
+            $tmp = Join-Path $AppDir ('RoboPaste.build-' + [guid]::NewGuid().ToString('N') + '.dll')
+            Add-Type -TypeDefinition $Code -OutputAssembly $tmp -ErrorAction Stop
+            [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($tmp))
+            if ([IO.File]::Exists($dll)) { [IO.File]::Delete($dll) }  # it did not load
+            [IO.File]::Move($tmp, $dll)                               # fails when another window was first: fine
+            foreach ($f in [IO.Directory]::GetFiles($AppDir, 'RoboPaste.*.dll')) {
+                # A fresh build-* file belongs to a window that is starting right now.
+                if ($f -ine $dll -and ($f -notlike '*\RoboPaste.build-*' -or [IO.File]::GetLastWriteTimeUtc($f) -lt [datetime]::UtcNow.AddHours(-1))) { try { [IO.File]::Delete($f) } catch { } }
+            }
+        }
+    } catch { }
+    if ($tmp) { try { [IO.File]::Delete($tmp) } catch { } }
+}
+if (-not ('RoboPaste.Scan' -as [type])) { Add-Type -TypeDefinition $Code -ErrorAction Stop }
 }
 
 function Get-NormalPath([string]$Path) {
@@ -257,15 +378,16 @@ function Get-Sides($Plan) {
     foreach ($p in @($Plan.Items | ForEach-Object Source) + $Plan.Dest) {
         $root = [IO.Path]::GetPathRoot($p); $where = if ($p -eq $Plan.Dest) { $p } else { [IO.Path]::GetDirectoryName($p) }
         if (-not $where) { $where = $p }
-        if (-not $roots.ContainsKey($where)) { $roots[$where] = 1; @{ Name=$root.TrimEnd('\'); Kind=[RoboPaste.Drive]::Kind($where) } }
+        if (-not $roots.ContainsKey($where)) { $roots[$where] = 1; @{ Name=$root.TrimEnd('\'); Kind=[RoboPaste.Drive]::Kind($where); Fat=[RoboPaste.Drive]::IsFat($where) } }
     }
 }
 
-function Get-Jobs($Plan, [string]$Mode, [bool]$Unbuffered, [int]$Count = $Threads, [bool]$Network = $false) {
+function Get-Jobs($Plan, [string]$Mode, [bool]$Unbuffered, [int]$Count = $Threads, [bool]$Network = $false, [bool]$Dst = $false) {
     # One robocopy command line per folder; loose files are grouped by the folder they are in.
     $retry = if ($Network) { '/R:5 /W:5' } else { '/R:2 /W:2' }
     $sw = "/COPY:DAT /DCOPY:DAT /MT:$Count $retry /FFT /XJ /NP /NDL /NJH /NJS /BYTES /FP"
     if ($Unbuffered -and -not $Network) { $sw += ' /J' }
+    if ($Dst) { $sw += ' /DST' }      # the scan must run with Dst too, or the two disagree
     if ($Mode -eq 'newer') { $sw += ' /XC /XO' } elseif ($Mode -eq 'skip') { $sw += ' /XC /XN /XO' }
     foreach ($i in @($Plan.Items | Where-Object IsDir)) {
         $extra = ''
@@ -283,8 +405,8 @@ function Get-Jobs($Plan, [string]$Mode, [bool]$Unbuffered, [int]$Count = $Thread
     }
 }
 
-function New-Scan($Plan, $Before) {
-    $s = New-Object RoboPaste.Scan
+function New-Scan($Plan, $Before, [bool]$Dst = $false) {
+    $s = New-Object RoboPaste.Scan; $s.Dst = $Dst
     if ($null -ne $Before) { $s.Before = $Before }
     $s.Start([string[]]@($Plan.Items | ForEach-Object Source), [string[]]@($Plan.Items | ForEach-Object Target), [bool[]]@($Plan.Items | ForEach-Object IsDir))
     $s
@@ -302,12 +424,14 @@ function Install-Menu {
     $target = Join-Path $AppDir 'RoboPaste.ps1'
     if ($ScriptPath -ine $target) { Copy-Item -LiteralPath $ScriptPath -Destination $target -Force }
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    # conhost --headless gives PowerShell a console without a window. -WindowStyle Hidden only hides one that has already flashed up.
+    $con = Join-Path $env:SystemRoot 'System32\conhost.exe'
     foreach ($k in $MenuKeys) {
         $var = if ($k -like '*Background*') { '%V' } else { '%1' }
         $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($k)
         $key.SetValue('MUIVerb', 'Paste with Robocopy'); $key.SetValue('MultiSelectModel', 'Single'); $key.SetValue('Position', 'Top'); $key.SetValue('Icon', 'shell32.dll,-16763')
         $cmd = $key.CreateSubKey('command')
-        $cmd.SetValue('', "`"$ps`" -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$target`" -Dest `"$var\.`"")
+        $cmd.SetValue('', "`"$con`" --headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -STA -File `"$target`" -Dest `"$var\.`"")
         $cmd.Close(); $key.Close()
     }
 }
@@ -315,29 +439,49 @@ function Uninstall-Menu {
     foreach ($k in $MenuKeys) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($k, $false) }
     $f = Join-Path $AppDir 'RoboPaste.ps1'
     if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
+    # The compiled code, then the folder itself, but only when nothing else is in it.
+    try { foreach ($d in [IO.Directory]::GetFiles($AppDir, 'RoboPaste.*.dll')) { try { [IO.File]::Delete($d) } catch { } }; [IO.Directory]::Delete($AppDir) } catch { }
+}
+function Get-RealDest([string]$Given, [string]$Parent) {
+    # conhost fills in %NAME% in its command line, so a folder really called "%TEMP%" arrives as another path. The right-click
+    # command itself still has the real name. Used only when it explains exactly what arrived, and that folder exists.
+    if ($Parent -notmatch '^"?[^"]*\\conhost\.exe"? --headless ' -or $Parent -notmatch ' -Dest "([^"]*%[^"]*)"') { return $Given }
+    $real = $Matches[1]
+    if ($real -ine $Given -and [Environment]::ExpandEnvironmentVariables($real) -ieq $Given -and [IO.Directory]::Exists($real)) { $real } else { $Given }
 }
 function Test-Menu { $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($MenuKeys[0] + '\command'); if ($k) { $k.Close(); $true } else { $false } }
 function Test-MenuCurrent {
-    # The menu runs its own copy of this script. True when that copy is this script, or a newer one (never offer to go back).
+    # The menu runs its own copy of this script. True when that copy is this script, or a newer one (never offer to go back). Versions from before v0.1 had a date for a number and count as older.
     $f = Join-Path $AppDir 'RoboPaste.ps1'
     if ($ScriptPath -ieq $f) { return $true }
     if (-not [IO.File]::Exists($f)) { return $false }
     try { $theirs = [IO.File]::ReadAllText($f).Replace("`r`n","`n"); $mine = [IO.File]::ReadAllText($ScriptPath).Replace("`r`n","`n") } catch { return $false }
     if ([string]::Equals($theirs, $mine, [StringComparison]::Ordinal)) { return $true }
-    $v = foreach ($t in $theirs, $mine) { if ($t -match '(?m)^\$ScriptVersion = ''v(\d+)-(\d+)-(\d+)\.(\d+)''') { [version]($Matches[1..4] -join '.') } else { [version]'0.0' } }
+    $v = foreach ($t in $theirs, $mine) { if ($t -match '(?m)^\$ScriptVersion = ''v(\d+)\.(\d+)''') { [version]"$($Matches[1]).$($Matches[2])" } else { [version]'0.0' } }
     $v[0] -gt $v[1]
 }
 
 if ($LibOnly) { return }
 if ($Install)   { Install-Menu;   'Added "Paste with Robocopy" to the right-click menu.'; return }
 if ($Uninstall) { Uninstall-Menu; 'Removed "Paste with Robocopy" from the right-click menu.'; return }
+$front = [RoboPaste.Native]::GetForegroundWindow()     # the window the click came from, see TakeFront
 
 # Sharp on every monitor: must run before WPF loads.
 try {
-    Add-Type -Namespace RoboPaste -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);'
     [AppContext]::SetSwitch('Switch.System.Windows.DoNotScaleForDpiChanges', $false)
     [void][RoboPaste.Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4))
 } catch { }
+# The trap at the top is for start-up. While it is active, any small error in a button or timer handler would break out of
+# the handler and close the window. A nested pipeline does not have that, so as soon as the window is up its messages run in one.
+Add-Type -AssemblyName WindowsBase
+[void][Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Loaded, [Action]{
+    if (-not $win -or -not $win.IsVisible) { return }
+    [void][powershell]::Create('CurrentRunspace').AddScript({
+        $winLoop = New-Object Windows.Threading.DispatcherFrame
+        $win.Add_Closed({ $winLoop.Continue = $false })
+        [Windows.Threading.Dispatcher]::PushFrame($winLoop)
+    }).Invoke()
+})
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
 [xml]$xaml = @'
@@ -597,7 +741,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
     <!-- header -->
     <Border Style="{StaticResource Card}" Padding="18,12" Margin="0,0,0,12">
       <StackPanel>
-        <TextBlock FontSize="19" FontWeight="SemiBold" Text="RoboPaste"/>
+        <TextBlock FontSize="19" FontWeight="SemiBold"><Run Text="RoboPaste"/><Run x:Name="HeadVersion" FontSize="13" FontWeight="Normal" Foreground="{DynamicResource Brush.Subtle}"/></TextBlock>
         <!-- the main option: the right-click menu -->
         <Border x:Name="MenuBox" Margin="0,12,0,0" Padding="16,14" BorderThickness="1" CornerRadius="{StaticResource Radius.Card}">
           <StackPanel>
@@ -683,14 +827,14 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
 $win = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $xaml))
 $ui = @{}; foreach ($n in $xaml.SelectNodes('//*[@*[local-name()="Name"]]')) { $id = $n.GetAttribute('Name','http://schemas.microsoft.com/winfx/2006/xaml'); if ($id) { $ui[$id] = $win.FindName($id) } }
 $win.Title = 'RoboPaste'
-$ui.VersionRun.Text = "   $ScriptVersion"
+$ui.VersionRun.Text = "   $ScriptVersion"; $ui.HeadVersion.Text = "  $ScriptVersion"
 foreach ($l in $ui.LinkRubinIt, $ui.LinkPupontech) { $l.Add_RequestNavigate({ param($o,$e) Start-Process explorer.exe -ArgumentList $e.Uri.AbsoluteUri; $e.Handled = $true }) }
 $dark = $Theme -eq 'Dark'
 if ($Theme -eq 'System') { try { $dark = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' AppsUseLightTheme -ErrorAction Stop).AppsUseLightTheme -eq 0 } catch { } }
 if ($dark) { $d = $win.Resources['Theme.Dark']; foreach ($k in @($d.Keys)) { $win.Resources[$k] = $d[$k] } }
 $S = @{ Phase='setup'; Sources=@(); Dest=''; Plan=$null; Scan=$null; Jobs=@(); JobNo=0; Proc=$null; Log=$null; LogPath=''; Tail=''; Base=0L; Cur=0L
         Total=0L; Mode='overwrite'; Errors=[ordered]@{}; Seen=0L; Clock=$null; Rate=New-Object Collections.Queue; KeepDiff=0L; WasCut=$false; Stopped=$false; Exit=0; Outcome=''
-        Name=''; Fresh=$null; Count=0; CloseAfter=$false }
+        Name=''; Fresh=$null; Count=0; CloseAfter=$false; Sides=@(); Dst=$false }
 
 function Show-Part([string]$Name, [bool]$On) { $ui[$Name].Visibility = if ($On) { 'Visible' } else { 'Collapsed' } }
 function Set-Phase([string]$Phase) {
@@ -754,7 +898,9 @@ function Start-Work {
     Show-Paths; Set-Details ''
     Set-Note $(if ($S.WasCut) { 'You used Cut. This tool only copies, so the originals stay where they are.' } else { '' })
     $ui.Head.Text = 'Looking at the files...'; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
-    $S.Scan = New-Scan $S.Plan
+    # FAT and FAT32 store local time, so their dates can be an hour off after the clocks change.
+    $S.Sides = @(Get-Sides $S.Plan); $S.Dst = @($S.Sides | Where-Object { $_.Fat }).Count -gt 0
+    $S.Scan = New-Scan $S.Plan $null $S.Dst
     Set-Phase 'scan'
 }
 function Complete-Scan {
@@ -762,6 +908,7 @@ function Complete-Scan {
     if ($c.Fatal) { Stop-Work 'failed' "Could not look through the files: $($c.Fatal)"; return }
     # Files that cannot be seen would count as new: overwritten without asking, and removed again after Cancel.
     if ($c.DestUnreadable.Count -gt 0) { Stop-Work 'failed' 'Part of the destination could not be read, so it is not safe to copy: existing files there might be overwritten without asking. Nothing was copied.' ((@($c.DestUnreadable) | ForEach-Object { "Could not read: $_" }) -join "`n"); return }
+    if ($c.Clashes.Count -gt 0) { Stop-Work 'failed' 'Some items at the destination have the same name but are a different kind: a file where a folder has to go, or the other way round. Nothing was copied. Rename or remove them, then paste again.' (@($c.Clashes) -join "`n"); return }
     if ($c.DiffFiles -gt 0 -and $OnConflict -eq 'ask') {
         $ui.Head.Text = "$($c.DiffFiles) file(s) already exist and are different"
         $ui.AskText.Text = "In $($c.NewerFiles) of them your copy is newer; in $($c.DiffFiles - $c.NewerFiles) the one at the destination is newer or the same age. What should happen to the existing files? New files are copied either way. If an earlier copy was interrupted, choose Replace all."
@@ -777,10 +924,11 @@ function Start-Copy([string]$Mode) {
     $count = $c.NewFiles + $(switch ($Mode) { 'overwrite' { $c.DiffFiles } 'newer' { $c.NewerFiles } default { 0 } })
     $S.KeepDiff = $(switch ($Mode) { 'overwrite' { 0 } 'newer' { $c.DiffFiles - $c.NewerFiles } default { $c.DiffFiles } })
     $free = [RoboPaste.Native]::Free($S.Dest)
-    # New files only: a file that is replaced reuses the room of the one it replaces.
-    if ($free -ge 0 -and $c.NewBytes -gt $free) { Stop-Work 'failed' ("Not enough room at the destination: {0} needed, {1} free. Nothing was copied." -f (Get-Size $c.NewBytes),(Get-Size $free)); return }
-    $how = Select-Threads @(Get-Sides $S.Plan); $ui.Hint.Text = $how.Why
-    $S.Jobs = @(Get-Jobs $S.Plan $Mode ($count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage) $how.Count $how.Network)
+    # New files in full. A file that is replaced reuses the room of the old one, so only what it grows by counts.
+    $need = $c.NewBytes + $(switch ($Mode) { 'overwrite' { $c.DiffGrow } 'newer' { $c.NewerGrow } default { 0 } })
+    if ($free -ge 0 -and $need -gt $free) { Stop-Work 'failed' ("Not enough room at the destination: {0} needed, {1} free. Nothing was copied." -f (Get-Size $need),(Get-Size $free)); return }
+    $how = Select-Threads $S.Sides; $ui.Hint.Text = $how.Why
+    $S.Jobs = @(Get-Jobs $S.Plan $Mode ($count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage) $how.Count $how.Network $S.Dst)
     $S.JobNo = 0; $S.Base = 0L; $S.Cur = 0L; $S.Rate.Clear(); $S.Clock = [Diagnostics.Stopwatch]::StartNew()
     $S.LogPath = Join-Path ([IO.Path]::GetTempPath()) ("RoboPaste-" + [guid]::NewGuid().ToString('N') + '.log')
     $S.Count = $count; $S.Name = ''
@@ -793,6 +941,7 @@ function Start-NextJob {
     $i = New-Object Diagnostics.ProcessStartInfo (Join-Path $env:SystemRoot 'System32\robocopy.exe'), ($S.Jobs[$S.JobNo] + ' /UNILOG:"' + $S.LogPath + '"')
     $i.UseShellExecute = $false; $i.CreateNoWindow = $true
     try { $S.Proc = [Diagnostics.Process]::Start($i); [void]$S.Proc.Handle } catch { Stop-Work 'failed' "Robocopy did not start: $($_.Exception.Message)"; return }
+    [void][RoboPaste.Native]::KillWithMe($S.Proc.Handle)     # never leave robocopy running on its own when this window dies
     $S.JobNo++; $S.Tail = ''
 }
 function Read-Log {
@@ -831,7 +980,7 @@ function Start-Check {
     $S.Clock.Stop(); [RoboPaste.Native]::KeepAwake($false)
     Clear-RootAttributes $S.Plan
     $ui.Head.Text = 'Checking that everything arrived...'; $ui.Now.Text = ''
-    $S.Scan = New-Scan $S.Plan (New-Object 'Collections.Generic.HashSet[string]'); Set-Phase 'check'
+    $S.Scan = New-Scan $S.Plan $S.Fresh $S.Dst; Set-Phase 'check'
 }
 function Complete-Check {
     $c = $S.Scan; $bad = $c.NewFiles + [Math]::Max(0, $c.DiffFiles - $S.KeepDiff)
@@ -876,7 +1025,7 @@ function Stop-Copy {
         $S.Proc.Dispose(); $S.Proc = $null
         $ui.Head.Text = 'Cancelling, removing unfinished files...'; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
         [RoboPaste.Native]::KeepAwake($false); Close-Log
-        $S.Scan = New-Scan $S.Plan $S.Fresh; Set-Phase 'tidy'
+        $S.Scan = New-Scan $S.Plan $S.Fresh $S.Dst; Set-Phase 'tidy'
     } elseif ($S.Phase -eq 'check') { Stop-Work 'stopped' 'The copying itself had finished; only the check afterwards was cancelled.' }
     else { Stop-Work 'stopped' 'Nothing was copied.' }
 }
@@ -943,10 +1092,19 @@ $timer.Add_Tick({
         $win.Close()
     }
 })
-$win.Add_ContentRendered({ $timer.Start() })
+$win.Add_ContentRendered({
+    $timer.Start()
+    [RoboPaste.Native]::TakeFront((New-Object Windows.Interop.WindowInteropHelper $win).Handle, $front)
+})
 
 Set-Note ''; Set-Details ''; $ui.Head.Text = 'What do you want to copy?'
 $S.Sources = @(if ($ListFile) { Get-Content -LiteralPath $ListFile -Encoding UTF8 } else { Get-Clip })
-if ($Dest) { $S.Dest = $Dest; Start-Work } else { Set-Phase 'setup'; Show-Paths }
+if ($Dest) { $S.Dest = Get-RealDest $Dest ([RoboPaste.Native]::ParentCommand()); Start-Work } else {
+    # Opened from a newer download while an older copy is in the right-click menu: replace that copy straight away.
+    $updated = $false
+    if (-not $ResultFile -and (Test-Menu) -and -not (Test-MenuCurrent)) { try { Install-Menu; $updated = $true } catch { } }
+    Set-Phase 'setup'; Show-Paths
+    if ($updated) { Set-Note "The right-click menu was updated to this version ($ScriptVersion)." 'Success' }
+}
 [void]$win.ShowDialog()
 $timer.Stop(); Close-Log
