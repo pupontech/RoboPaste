@@ -519,6 +519,180 @@ function Test-MenuCurrent {
     $v[0] -gt $v[1]
 }
 
+$UpdateApi = 'https://api.github.com/repos/pupontech/RoboPaste/releases/latest'
+$UpdateDays = 7
+
+function Get-UpdateSettings {
+    $s = [pscustomobject]@{ Check=$true; LastCheck=''; Latest='' }
+    try {
+        $j = [IO.File]::ReadAllText((Join-Path $AppDir 'settings.json')) | ConvertFrom-Json
+        if ($j.Check -is [bool]) { $s.Check = $j.Check }
+        if ($j.LastCheck -is [string]) { $s.LastCheck = $j.LastCheck }
+        if ($j.Latest -is [string] -and $j.Latest -match '^v[0-9]+\.[0-9]+\z') { $s.Latest = $j.Latest }
+    } catch { }
+    $s
+}
+function Save-UpdateSettings($s) {
+    # No folder means not installed: nothing is remembered, and nothing is left behind.
+    try {
+        if ([IO.Directory]::Exists($AppDir)) { [IO.File]::WriteAllText((Join-Path $AppDir 'settings.json'), (ConvertTo-Json ([ordered]@{ Check=[bool]$s.Check; LastCheck=[string]$s.LastCheck; Latest=[string]$s.Latest }))) }
+    } catch { }
+}
+function Test-UpdateDue($s, [datetime]$Now) {
+    if (-not $s.Check) { return $false }
+    $last = [datetime]::MinValue
+    if (-not [datetime]::TryParse([string]$s.LastCheck, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal', [ref]$last)) { return $true }
+    $age = $Now.ToUniversalTime() - $last
+    $age.Ticks -lt 0 -or $age.TotalDays -ge $UpdateDays
+}
+
+function ConvertFrom-Release([string]$Json) {
+    try { $r = $Json | ConvertFrom-Json } catch { throw 'GitHub sent an answer that could not be read.' }
+    $tag = [string]$r.tag_name
+    if ($tag -cnotmatch '^v[0-9]{1,9}\.[0-9]{1,9}\z') { throw 'The latest release has no usable version number.' }
+    $name = "RoboPaste-$tag.zip"
+    $assets = @($r.assets | Where-Object { $_.name -ceq $name })
+    if ($assets.Count -ne 1) { throw "The latest release has no file called $name." }
+    $a = $assets[0]
+    # The whole address, not only its start: "..\" further on would lead somewhere else.
+    if ([string]$a.browser_download_url -cne "https://github.com/pupontech/RoboPaste/releases/download/$tag/$name") { throw 'The download address of the update is not the expected one.' }
+    if ([string]$a.digest -notmatch '^sha256:([0-9a-f]{64})\z') { throw 'The latest release has no checksum, so it cannot be verified.' }
+    $hash = $Matches[1].ToLowerInvariant()
+    $size = $a.size -as [long]
+    if ($size -le 0 -or $size -gt 20MB) { throw 'The size of the update is not believable.' }
+    [pscustomobject]@{ Tag=$tag; Version=[version]$tag.Substring(1); Url=[string]$a.browser_download_url; Sha256=$hash; Size=$size }
+}
+function Test-Newer([string]$Tag) {
+    if ($Tag -notmatch '^v[0-9]{1,9}\.[0-9]{1,9}\z') { return $false }
+    [version]$Tag.Substring(1) -gt [version]$ScriptVersion.Substring(1)
+}
+
+function Expand-Update([string]$Zip, $Release, [string]$Folder) {
+    $tag = [string]$Release.Tag
+    if ($tag -cnotmatch '^v[0-9]{1,9}\.[0-9]{1,9}\z') { throw 'The update has no usable version number.' }
+    Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+    try { $info = New-Object IO.FileInfo $Zip; $length = $info.Length } catch { throw 'The downloaded update cannot be read.' }
+    if ($length -ne $Release.Size) { throw 'The download is incomplete or has the wrong size.' }
+    # Read once, so that what is unpacked is exactly what was checked.
+    $bytes = [IO.File]::ReadAllBytes($info.FullName)
+    $sha = New-Object Security.Cryptography.SHA256CryptoServiceProvider
+    if ([BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','') -ine $Release.Sha256) { throw 'The download does not match its checksum.' }
+    $want = "RoboPaste/Tool files/RoboPaste.$tag.ps1"; $max = 5MB
+    $data = New-Object IO.MemoryStream
+    try {
+        $archive = New-Object IO.Compression.ZipArchive((New-Object IO.MemoryStream(,$bytes)), [IO.Compression.ZipArchiveMode]::Read)
+        $found = @($archive.Entries | Where-Object { $_.FullName -ceq $want })
+        if ($found.Count -eq 1 -and $found[0].Length -le $max) {
+            $in = $found[0].Open(); $chunk = New-Object byte[] 65536
+            # Counted while reading: the size written in the zip is only a claim.
+            while ($data.Length -le $max -and ($n = $in.Read($chunk, 0, $chunk.Length)) -gt 0) { $data.Write($chunk, 0, $n) }
+            $in.Dispose()
+        }
+        $archive.Dispose()
+    } catch { throw 'The downloaded update is not a readable zip file.' }
+    if ($found.Count -ne 1) { throw 'The update does not contain the RoboPaste script.' }
+    if ($found[0].Length -gt $max -or $data.Length -gt $max) { throw 'The script in the update is too large.' }
+    $data.Position = 0
+    $text = (New-Object IO.StreamReader($data, [Text.Encoding]::UTF8)).ReadToEnd()
+    $tokens = $null; $errors = $null
+    [void][Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw 'The script in the update is damaged.' }
+    if ($text -cnotmatch ('(?m)^\$ScriptVersion = ''' + [regex]::Escape($tag) + '''')) { throw 'The script in the update is not the version the release says it is.' }
+    [void][IO.Directory]::CreateDirectory($Folder)
+    $file = Join-Path $Folder "RoboPaste.$tag.ps1"
+    try { [IO.File]::WriteAllBytes($file, $data.ToArray()) } catch { try { [IO.File]::Delete($file) } catch { }; throw 'The update could not be saved.' }
+    $file
+}
+
+function Invoke-UpdateWorker([string]$Kind, $Release, [string]$Folder, [string]$Api) {
+    # Runs in the background runspace of Start-UpdateJob.
+    $ErrorActionPreference = 'Stop'
+    $zip = ''; $req = $null; $res = $null; $out = $null
+    try {
+        # 0 lets Windows choose, which includes TLS 1.2; adding to it would switch the others off.
+        if ([int][Net.ServicePointManager]::SecurityProtocol) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }
+        $url = if ($Kind -eq 'check') { $Api } else { $Release.Url }
+        $req = [Net.WebRequest]::Create($url)
+        $req.UserAgent = 'RoboPaste'
+        $req.Proxy = [Net.WebRequest]::GetSystemWebProxy(); $req.Proxy.Credentials = [Net.CredentialCache]::DefaultCredentials
+        $req.Timeout = 15000; $req.ReadWriteTimeout = 30000
+        $res = $req.GetResponse()
+        if ($Kind -eq 'check') {
+            $reader = New-Object IO.StreamReader($res.GetResponseStream(), [Text.Encoding]::UTF8)
+            $json = $reader.ReadToEnd()
+            $out = [pscustomobject]@{ Ok=$true; Error=''; Release=(ConvertFrom-Release $json); Path='' }
+        } else {
+            [void][IO.Directory]::CreateDirectory($Folder)
+            $zip = Join-Path $Folder ('RoboPaste.download-' + [guid]::NewGuid().ToString('N') + '.zip')
+            $to = [IO.File]::Create($zip)
+            try {
+                $from = $res.GetResponseStream(); $chunk = New-Object byte[] 65536; $total = 0
+                while ($true) {
+                    try { $n = $from.Read($chunk, 0, $chunk.Length) } catch { throw 'The download was interrupted. Check the internet connection.' }
+                    if ($n -le 0) { break }
+                    $total += $n
+                    if ($total -gt $Release.Size) { throw 'The download is larger than the release says.' }
+                    $to.Write($chunk, 0, $n)
+                }
+            } finally { $to.Dispose() }
+            $out = [pscustomobject]@{ Ok=$true; Error=''; Release=$Release; Path=(Expand-Update $zip $Release $Folder) }
+        }
+    } catch {
+        $e = $_.Exception
+        while ($e -isnot [Net.WebException] -and $e.InnerException) { $e = $e.InnerException }
+        $why = if ($e -is [Net.WebException]) {
+            $code = if ($e.Response) { [int]$e.Response.StatusCode } else { 0 }
+            if ($code -eq 403 -or $code -eq 429) { 'GitHub is limiting requests right now. Try again in an hour.' }
+            elseif ($code -eq 404) { 'No published update was found on GitHub.' }
+            elseif ($code -eq 407) { 'The proxy server asked for a sign-in, so GitHub could not be reached.' }
+            elseif ($code) { "GitHub answered with an error ($code). Try again later." }
+            elseif ($e.Status -eq 'Timeout') { 'GitHub took too long to answer. Try again later.' }
+            elseif ($e.Status -eq 'TrustFailure' -or $e.Status -eq 'SecureChannelFailure') { 'A secure connection to GitHub could not be made.' }
+            else { 'GitHub could not be reached. Check the internet connection.' }
+        } elseif ($e -is [Management.Automation.RuntimeException]) { $e.Message } else { "The update failed: $($e.Message)" }
+        $out = [pscustomobject]@{ Ok=$false; Error=$why; Release=$Release; Path='' }
+    } finally {
+        if ($req) { try { $req.Abort() } catch { } }
+        if ($res) { try { $res.Close() } catch { } }
+        if ($zip) { try { [IO.File]::Delete($zip) } catch { } }
+    }
+    $out
+}
+
+$UpdateAbandoned = New-Object Collections.ArrayList
+function Start-UpdateJob([ValidateSet('check','download')][string]$Kind, $Release, [string]$Folder, [string]$Api = $UpdateApi) {
+    foreach ($old in @($UpdateAbandoned)) { if ($old.Handle.IsCompleted) { $old.Shell.Runspace.Dispose(); $old.Shell.Dispose(); $UpdateAbandoned.Remove($old) } }
+    $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($name in 'ConvertFrom-Release', 'Expand-Update', 'Invoke-UpdateWorker') {
+        $iss.Commands.Add((New-Object Management.Automation.Runspaces.SessionStateFunctionEntry($name, (Get-Command $name -CommandType Function).Definition)))
+    }
+    $rs = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss); $rs.Open()
+    $ps = [Management.Automation.PowerShell]::Create(); $ps.Runspace = $rs
+    [void]$ps.AddCommand('Invoke-UpdateWorker').AddArgument($Kind).AddArgument($Release).AddArgument($Folder).AddArgument($Api)
+    # The request has its own timeouts; this limit also covers a lookup or a slow trickle that they miss.
+    @{ Shell=$ps; Handle=$ps.BeginInvoke(); Release=$Release; Clock=[Diagnostics.Stopwatch]::StartNew(); Limit=$(if ($Kind -eq 'check') { 30 } else { 300 }); Result=$null }
+}
+function Stop-UpdateJob($job) {
+    if ($job.Result) { return }
+    $job.Result = [pscustomobject]@{ Ok=$false; Error='The update was stopped.'; Release=$job.Release; Path='' }
+    # Waiting or disposing here would block until the network gives up, so that is left to the next Start-UpdateJob.
+    [void]$job.Shell.BeginStop($null, $null)
+    [void]$UpdateAbandoned.Add($job)
+}
+function Receive-UpdateJob($job) {
+    if ($job.Result) { return $job.Result }
+    if (-not $job.Handle.IsCompleted) {
+        if ($job.Clock.Elapsed.TotalSeconds -lt $job.Limit) { return $null }
+        Stop-UpdateJob $job
+        $job.Result.Error = 'GitHub took too long to answer. Try again later.'
+        return $job.Result
+    }
+    try { $job.Result = @($job.Shell.EndInvoke($job.Handle))[-1] } catch { }
+    if (-not $job.Result) { $job.Result = [pscustomobject]@{ Ok=$false; Error='The update failed.'; Release=$job.Release; Path='' } }
+    $job.Shell.Runspace.Dispose(); $job.Shell.Dispose()
+    $job.Result
+}
+
 if ($LibOnly) { return }
 if ($Install)   { Install-Menu;   'Added "Paste with Robocopy" to the right-click menu.'; return }
 if ($Uninstall) { Uninstall-Menu; 'Removed "Paste with Robocopy" from the right-click menu.'; return }
