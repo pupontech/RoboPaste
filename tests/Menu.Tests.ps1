@@ -43,6 +43,8 @@ $id = [guid]::NewGuid().ToString('N').Substring(0, 8); $label = "RoboPaste test 
 $work = Join-Path ([IO.Path]::GetTempPath()) "RoboPasteMenu-$id"
 $AppDir = "$work\appdir"
 $MenuKeys = @($MenuKeys | ForEach-Object { $_ -replace 'RIT\.RoboPaste$', "RIT.RoboPasteTest-$id" })
+$StartMenuDir = "$work\programs"
+$UninstallKey = "Software\RoboPasteTest-$id"
 if (@($MenuKeys | Where-Object { $_ -notlike "*RIT.RoboPasteTest-$id" }).Count) { 'FAIL  test names were not set'; exit 1 }
 $user = [Microsoft.Win32.Registry]::CurrentUser
 function Set-Label { foreach ($k in $MenuKeys) { $x = $user.OpenSubKey($k, $true); $x.SetValue('MUIVerb', $label); $x.Close() } }
@@ -64,7 +66,7 @@ try {
     Assert 'removing leaves no key and no folder' (@($MenuKeys | Where-Object { $user.OpenSubKey($_) }).Count -eq 0 -and -not [IO.Directory]::Exists($AppDir))
 } catch { $failed++; "FAIL  stopped by an error: $($_.Exception.Message)"; $_.ScriptStackTrace
 } finally {
-    foreach ($k in $MenuKeys) { $user.DeleteSubKeyTree($k, $false) }
+    foreach ($k in @($MenuKeys) + $UninstallKey) { $user.DeleteSubKeyTree($k, $false) }
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Continue }
 }
 ''

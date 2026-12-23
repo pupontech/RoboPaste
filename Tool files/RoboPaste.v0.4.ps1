@@ -22,6 +22,7 @@ param(
     [ValidateSet('ask','overwrite','newer','skip')][string]$OnConflict = 'ask',
     [switch]$Install,
     [switch]$Uninstall,
+    [switch]$Ask,             # with -Uninstall: ask first, then say it is done (the "Installed apps" button)
     [ValidateSet('System','Light','Dark')][string]$Theme = 'System',   # System follows the Windows app setting
     [switch]$LibOnly,         # tests: load the functions, open nothing
     [switch]$Cut,             # tests: treat the sources as cut (Ctrl+X), so this is a move
@@ -50,6 +51,8 @@ $ScriptPath = $PSCommandPath
 $MenuKeys = 'Software\Classes\Directory\Background\shell\RIT.RoboPaste',
             'Software\Classes\Directory\shell\RIT.RoboPaste',
             'Software\Classes\Drive\shell\RIT.RoboPaste'
+$StartMenuDir = [Environment]::GetFolderPath('Programs')
+$UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\RoboPaste'   # the entry in "Installed apps"
 
 if (-not ('RoboPaste.Scan' -as [type])) {
 $Code = @'
@@ -477,10 +480,23 @@ function Clear-RootAttributes($Plan) {
 function Install-Menu {
     [void][IO.Directory]::CreateDirectory($AppDir)
     $target = Join-Path $AppDir 'RoboPaste.ps1'
-    if ($ScriptPath -ine $target) { Copy-Item -LiteralPath $ScriptPath -Destination $target -Force }
+    # Written next to it and then swapped in, so an interrupted copy never leaves half a script behind.
+    $tmp = "$target.tmp"
+    try {
+        if ($ScriptPath -ine $target) { Copy-Item -LiteralPath $ScriptPath -Destination $tmp -Force -ErrorAction Stop }
+        # A window running the installed copy removed it and is adding it again: put back what it kept.
+        elseif (-not [IO.File]::Exists($target) -and $script:RemovedCopy) { [IO.File]::WriteAllBytes($tmp, $script:RemovedCopy) }
+        if ([IO.File]::Exists($tmp)) {
+            [IO.File]::SetAttributes($tmp, 'Normal')     # a read-only source would block the next update
+            if ([IO.File]::Exists($target)) { [IO.File]::SetAttributes($target, 'Normal'); [IO.File]::Replace($tmp, $target, [NullString]::Value) }
+            else { [IO.File]::Move($tmp, $target) }
+        }
+    } finally { if ([IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } } }
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     # conhost --headless gives PowerShell a console without a window. -WindowStyle Hidden only hides one that has already flashed up.
     $con = Join-Path $env:SystemRoot 'System32\conhost.exe'
+    $run = "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -STA -File `"$target`""
+    $icon = Join-Path $env:SystemRoot 'System32\shell32.dll,-16763'
     foreach ($k in $MenuKeys) {
         $var = if ($k -like '*Background*') { '%V' } else { '%1' }
         $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($k)
@@ -489,16 +505,43 @@ function Install-Menu {
         # the entry altogether. Versions up to v0.3 set it there too, so take it out as well.
         if ($k -like '*Background*') { $key.DeleteValue('MultiSelectModel', $false) } else { $key.SetValue('MultiSelectModel', 'Single') }
         $cmd = $key.CreateSubKey('command')
-        $cmd.SetValue('', "`"$con`" --headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -STA -File `"$target`" -Dest `"$var\.`"")
+        $cmd.SetValue('', "`"$con`" $run -Dest `"$var\.`"")
         $cmd.Close(); $key.Close()
     }
+    # A PC that blocks COM gets no Start menu entry; everything else still works there.
+    try {
+        [void][IO.Directory]::CreateDirectory($StartMenuDir)
+        $link = (New-Object -ComObject WScript.Shell -ErrorAction Stop).CreateShortcut((Join-Path $StartMenuDir 'RoboPaste.lnk'))
+        $link.TargetPath = $con; $link.Arguments = $run; $link.IconLocation = $icon; $link.WorkingDirectory = $AppDir
+        $link.Save()
+    } catch { }
+    $size = 0; foreach ($f in [IO.Directory]::GetFiles($AppDir, 'RoboPaste*')) { $size += (New-Object IO.FileInfo $f).Length }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($UninstallKey)
+    $values = @{ DisplayName='RoboPaste'; DisplayVersion=$ScriptVersion.TrimStart('v'); Publisher='Rubin IT and pupontech'; DisplayIcon=$icon
+                 InstallLocation=$AppDir; URLInfoAbout='https://github.com/pupontech/RoboPaste'; UninstallString="`"$con`" $run -Uninstall -Ask"
+                 NoModify=1; NoRepair=1; EstimatedSize=[int][Math]::Ceiling($size / 1KB) }
+    foreach ($n in $values.Keys) { $key.SetValue($n, $values[$n]) }      # an int is stored as a DWORD
+    $key.Close()
+}
+function Show-Box([string]$Text, [string]$Buttons, [string]$Icon) {
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+    # Button2 = "No" is what Enter picks. The owner keeps the box in front: there is no window behind it.
+    "$([System.Windows.Forms.MessageBox]::Show((New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }), $Text, 'RoboPaste', $Buttons, $Icon, $(if ($Buttons -eq 'YesNo') { 'Button2' } else { 'Button1' })))"
 }
 function Uninstall-Menu {
     foreach ($k in $MenuKeys) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($k, $false) }
-    $f = Join-Path $AppDir 'RoboPaste.ps1'
-    if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
+    if ($StartMenuDir) { $link = Join-Path $StartMenuDir 'RoboPaste.lnk'; if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force -ErrorAction Stop } }
+    $target = Join-Path $AppDir 'RoboPaste.ps1'
+    if ($ScriptPath -ieq $target -and [IO.File]::Exists($target)) { $script:RemovedCopy = [IO.File]::ReadAllBytes($target) }
+    # Only files RoboPaste made itself, by name.
+    foreach ($f in $target, "$target.tmp", (Join-Path $AppDir 'settings.json')) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction Stop } }
     # The compiled code, then the folder itself, but only when nothing else is in it.
-    try { foreach ($d in [IO.Directory]::GetFiles($AppDir, 'RoboPaste.*.dll')) { try { [IO.File]::Delete($d) } catch { } }; [IO.Directory]::Delete($AppDir) } catch { }
+    try {
+        foreach ($d in [IO.Directory]::GetFiles($AppDir, 'RoboPaste.*.dll')) { if ($d -like '*.dll') { try { [IO.File]::Delete($d) } catch { } } }
+        [IO.Directory]::Delete($AppDir)
+    } catch { }
+    # Last, so that after a failure above the "Installed apps" entry is still there to try again.
+    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($UninstallKey, $false)
 }
 function Get-RealDest([string]$Given, [string]$Parent) {
     # conhost fills in %NAME% in its command line, so a folder really called "%TEMP%" arrives as another path. The right-click
@@ -521,7 +564,11 @@ function Test-MenuCurrent {
 
 if ($LibOnly) { return }
 if ($Install)   { Install-Menu;   'Added "Paste with Robocopy" to the right-click menu.'; return }
-if ($Uninstall) { Uninstall-Menu; 'Removed "Paste with Robocopy" from the right-click menu.'; return }
+if ($Uninstall) {
+    if ($Ask -and (Show-Box 'Remove RoboPaste from this PC?' 'YesNo' 'Question') -ne 'Yes') { return }
+    Uninstall-Menu
+    if ($Ask) { [void](Show-Box 'RoboPaste was removed from this PC.' 'OK' 'Information') }
+    'Removed "Paste with Robocopy" from the right-click menu.'; return }
 $front = [RoboPaste.Native]::GetForegroundWindow()     # the window the click came from, see TakeFront
 
 # Sharp on every monitor: must run before WPF loads.
