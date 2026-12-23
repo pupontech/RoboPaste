@@ -54,11 +54,11 @@ try {
     Uninstall-Menu
     [void][IO.Directory]::CreateDirectory($AppDir)
     [IO.File]::WriteAllText($target, "`$ScriptVersion = 'v0.3'"); [IO.File]::SetAttributes($target, 'ReadOnly')
-    [IO.File]::WriteAllText("$AppDir\RoboPaste.0123456789abcdef.dll", 'old'); [IO.File]::WriteAllText("$target.tmp", 'half a cop')
+    [IO.File]::WriteAllText("$AppDir\RoboPaste.0123456789abcdef.dll", 'old'); [IO.File]::WriteAllText("$target.99999.tmp", 'half a cop')
     foreach ($key in $MenuKeys) { $x = $user.CreateSubKey($key); $x.SetValue('MultiSelectModel', 'Single'); $c = $x.CreateSubKey('command'); $c.SetValue('', 'old'); $c.Close(); $x.Close() }
     Assert 'upgrade: the old copy does not count as current' (-not (Test-MenuCurrent))
     Install-Menu
-    Assert 'upgrade: new script, temp file gone' ((Test-Same $target $tool.FullName) -and -not (Test-Path -LiteralPath "$target.tmp")) (Get-Names)
+    Assert 'upgrade: new script, temp file gone' ((Test-Same $target $tool.FullName) -and -not (Test-Path -Path "$target.$PID*.tmp")) (Get-Names)
     Assert 'upgrade: menu repaired' ((Get-Value $MenuKeys[0] 'MultiSelectModel') -eq $null -and (Get-Value "$($MenuKeys[0])\command" '') -ne 'old')
     Assert 'upgrade: shortcut and entry added' ((Test-Path -LiteralPath $lnk) -and (Get-Value $UninstallKey 'DisplayVersion') -eq $ScriptVersion.Substring(1))
 
@@ -116,7 +116,7 @@ try {
     $env:ROBOPASTE_TEST_HOLD = $null
     [IO.File]::WriteAllText("$work\newer.ps1", "$patched`r`n# newer"); $ScriptPath = "$work\newer.ps1"
     Install-Menu
-    Assert 'update with a window open: the copy is replaced' ((Test-Same $target $ScriptPath) -and -not (Test-Path -LiteralPath "$target.tmp") -and -not $p.HasExited)
+    Assert 'update with a window open: the copy is replaced' ((Test-Same $target $ScriptPath) -and -not (Test-Path -Path "$target.$PID*.tmp") -and -not $p.HasExited)
     Stop-Process -Id $p.Id -Force; [void]$p.WaitForExit(5000)
 
     # --- a window running the installed copy: remove, then add again, then remove ---
@@ -130,6 +130,11 @@ try {
     Assert 'removed from inside its own folder: only the empty folder can stay' ((Test-Gone) -and (Get-Names) -eq '') (Get-Names)
     Install-Menu; Uninstall-Menu
     Assert 'full uninstall leaves nothing' ((Test-Gone) -and -not (Test-Path -LiteralPath $AppDir) -and @(Get-ChildItem -LiteralPath $StartMenuDir -Filter 'RoboPaste*').Count -eq 0)
+    # A window of the installed copy, after RoboPaste was uninstalled somewhere else: no script to install from.
+    $was = $ScriptPath; $ScriptPath = $target; $script:RemovedCopy = $null; $said = ''
+    try { Install-Menu } catch { $said = $_.Exception.Message } finally { $ScriptPath = $was }
+    Assert 'install without a script to copy: an error, and no menu entry that leads nowhere' ($said -like '*script is missing*' -and -not (Test-Menu)) $said
+    Uninstall-Menu
 } catch { $failed++; "FAIL  stopped by an error: $($_.Exception.Message)"; $_.ScriptStackTrace
 } finally {
     $env:ROBOPASTE_APPDIR = $oldApp; $env:ROBOPASTE_TEST_ANSWER = $null; $env:ROBOPASTE_TEST_HOLD = $null

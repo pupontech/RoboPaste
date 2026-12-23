@@ -483,17 +483,22 @@ function Install-Menu {
     [void][IO.Directory]::CreateDirectory($AppDir)
     $target = Join-Path $AppDir 'RoboPaste.ps1'
     # Written next to it and then swapped in, so an interrupted copy never leaves half a script behind.
-    $tmp = "$target.tmp"
+    $tmp = "$target.$PID.tmp"; $old = "$target.$PID.old.tmp"     # own names: two windows can install at once
     try {
         if ($ScriptPath -ine $target) { Copy-Item -LiteralPath $ScriptPath -Destination $tmp -Force -ErrorAction Stop }
         # A window running the installed copy removed it and is adding it again: put back what it kept.
         elseif (-not [IO.File]::Exists($target) -and $script:RemovedCopy) { [IO.File]::WriteAllBytes($tmp, $script:RemovedCopy) }
         if ([IO.File]::Exists($tmp)) {
             [IO.File]::SetAttributes($tmp, 'Normal')     # a read-only source would block the next update
-            if ([IO.File]::Exists($target)) { [IO.File]::SetAttributes($target, 'Normal'); [IO.File]::Replace($tmp, $target, [NullString]::Value) }
+            if ([IO.File]::Exists($target)) { [IO.File]::SetAttributes($target, 'Normal'); [IO.File]::Replace($tmp, $target, $old) }
             else { [IO.File]::Move($tmp, $target) }
         }
-    } finally { if ([IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } } }
+    } finally {
+        # Windows can fail half-way through a swap, with the old script already moved aside: put that one back.
+        if (-not [IO.File]::Exists($target) -and [IO.File]::Exists($old)) { try { [IO.File]::Move($old, $target) } catch { } }
+        if ([IO.File]::Exists($target)) { foreach ($f in $tmp, $old) { try { [IO.File]::Delete($f) } catch { } } }
+    }
+    if (-not [IO.File]::Exists($target)) { throw 'The RoboPaste script is missing. Open START HERE from a downloaded copy.' }
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     # conhost --headless gives PowerShell a console without a window. -WindowStyle Hidden only hides one that has already flashed up.
     $con = Join-Path $env:SystemRoot 'System32\conhost.exe'
@@ -536,7 +541,7 @@ function Uninstall-Menu {
     $target = Join-Path $AppDir 'RoboPaste.ps1'
     if ($ScriptPath -ieq $target -and [IO.File]::Exists($target)) { $script:RemovedCopy = [IO.File]::ReadAllBytes($target) }
     # Only files RoboPaste made itself, by name.
-    foreach ($f in $target, "$target.tmp", (Join-Path $AppDir 'settings.json')) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction Stop } }
+    foreach ($f in @($target, (Join-Path $AppDir 'settings.json')) + @(if ([IO.Directory]::Exists($AppDir)) { [IO.Directory]::GetFiles($AppDir, 'RoboPaste.ps1.*.tmp') })) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction Stop } }
     # The compiled code, then the folder itself, but only when nothing else is in it.
     try {
         foreach ($d in [IO.Directory]::GetFiles($AppDir, 'RoboPaste.*.dll')) { if ($d -like '*.dll') { try { [IO.File]::Delete($d) } catch { } } }
@@ -1180,7 +1185,7 @@ function Show-Update {
 }
 function Start-Update([string]$Step, [bool]$Asked) {
     # Asked: by a click. The weekly check says nothing when it fails and tries again the next time a window opens.
-    $U.Asked = $Asked; $U.Text = ''
+    $U.Asked = $Asked; $U.Text = ''; if ($Step -eq 'check') { Clear-OldUpdates }
     try {
         if ($Step -eq 'download') {
             $U.Folder = Join-Path ([IO.Path]::GetTempPath()) ('RoboPaste-update-' + [guid]::NewGuid().ToString('N'))
@@ -1189,6 +1194,10 @@ function Start-Update([string]$Step, [bool]$Asked) {
         $U.Step = $Step
     } catch { Stop-Update "That did not work: $($_.Exception.Message)" }
     Show-Update
+}
+function Clear-OldUpdates {
+    # Left when a window was closed during an update. A day old, so never one that is still being installed.
+    try { foreach ($d in [IO.Directory]::GetDirectories([IO.Path]::GetTempPath(), 'RoboPaste-update-*')) { if ([IO.Directory]::GetLastWriteTimeUtc($d) -lt [datetime]::UtcNow.AddDays(-1)) { [IO.Directory]::Delete($d, $true) } } } catch { }
 }
 function Stop-Update([string]$Text) {
     $U.Step = ''; $U.Job = $null; $U.Proc = $null; $U.Text = if ($U.Asked) { $Text } else { '' }
@@ -1206,6 +1215,8 @@ function Update-Update {
     }
     $r = Receive-UpdateJob $U.Job; if (-not $r) { return }
     if (-not $r.Ok) { Stop-Update $r.Error; return }
+    # Uninstalled in the meantime, here or in Windows Settings: an update must not bring it back.
+    if (-not (Test-Menu)) { $U.Go = $false; Stop-Update ''; return }
     if ($U.Step -eq 'check') {
         $U.Release = $r.Release; $U.Settings.Latest = $r.Release.Tag; $U.Settings.LastCheck = [datetime]::UtcNow.ToString('o'); Save-UpdateSettings $U.Settings
         if ($U.Go -and (Test-Newer $r.Release.Tag)) { $U.Go = $false; Start-Update 'download' $true; return }
@@ -1461,7 +1472,7 @@ $ui.BtnCopyText.Add_Click({ try { [Windows.Forms.Clipboard]::SetText($ui.Note.Te
 $ui.BtnOpen.Add_Click({ Start-Process explorer.exe -ArgumentList ('"' + $S.Dest + '"') })
 $ui.BtnClose.Add_Click({ if ($S.Phase -in 'scan','ask','copy','paused','check') { Stop-Copy } else { $win.Close() } })
 function Update-Menu([string]$Action) {
-    try { if ($Action -eq 'remove') { Uninstall-Menu; $U.Settings = Get-UpdateSettings } else { Install-Menu }; Set-Note '' }
+    try { if ($Action -eq 'remove') { Uninstall-Menu; $U.Go = $false; $U.Settings = Get-UpdateSettings } else { Install-Menu }; Set-Note '' }
     catch { Set-Note "That did not work: $($_.Exception.Message)" 'Danger' }
     Set-Phase 'setup'
 }
@@ -1522,4 +1533,7 @@ if ($Dest) { $S.Dest = Get-RealDest $Dest ([RoboPaste.Native]::ParentCommand());
 [void]$win.ShowDialog()
 $timer.Stop(); Close-Log
 # PowerShell would wait for a request that is still under way before it ends.
-if ($U.Job) { [Environment]::Exit(0) }
+if ($U.Job) {
+    if ($U.Step -eq 'download') { try { [IO.Directory]::Delete($U.Folder, $true) } catch { } }
+    [Environment]::Exit(0)
+}

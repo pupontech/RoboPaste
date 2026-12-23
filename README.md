@@ -86,7 +86,7 @@ An antivirus program can also block RoboPaste, because it runs PowerShell withou
 
 ## Uninstall
 
-Open **RoboPaste** from the Start menu and click **Uninstall**, or uninstall it from **Installed apps** in Windows Settings. That removes everything RoboPaste put on the PC, including its folder `%LOCALAPPDATA%\RIT-RoboPaste` if nothing else is in it.
+Open **RoboPaste** from the Start menu and click **Uninstall**, or uninstall it from **Installed apps** in Windows Settings. That removes the menu entries, the program and its settings, including the folder `%LOCALAPPDATA%\RIT-RoboPaste` if nothing else is in it.
 
 ## License
 
