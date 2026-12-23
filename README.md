@@ -45,6 +45,8 @@ The check asks GitHub for the latest release and sends nothing about you or your
 
 Versions before 0.5 have no update button: download the new zip once, extract it, and open **START HERE.bat**. It replaces the older copy by itself.
 
+The [releases page](https://github.com/pupontech/RoboPaste/releases) lists what changed in each version.
+
 ## Everyday use
 
 1. Select files or folders in Explorer and press **Ctrl+C**.
@@ -70,7 +72,9 @@ An original stays where it is when:
 - it is a link or junction, which RoboPaste does not copy,
 - both paths lead to the same folder, for example a mapped drive and its share name.
 
-Cancelling a move never removes an original that was not copied and checked. Files picked or dropped in the window are always copied, never moved.
+Cancelling a move never removes an original that was not copied and checked. You can also click **Cancel** while the originals are being removed: RoboPaste stops, says how many it removed, and leaves the rest in the old place. By then every file is already at the destination.
+
+Files picked or dropped in the window are always copied, never moved.
 
 ## Existing files
 
