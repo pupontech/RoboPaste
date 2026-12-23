@@ -37,7 +37,7 @@ try {
     Assert 'shortcut: target' ($l.TargetPath -ieq $con) $l.TargetPath
     Assert 'shortcut: arguments, without -Dest' ($l.Arguments -ceq $run) $l.Arguments
     Assert 'shortcut: icon' ($l.IconLocation -ieq "$env:SystemRoot\System32\shell32.dll,-16763") $l.IconLocation
-    Assert 'shortcut: working folder' ($l.WorkingDirectory -ieq $AppDir) $l.WorkingDirectory
+    Assert 'shortcut: working folder is not the app folder, which could then not be removed' ($l.WorkingDirectory -ieq $env:USERPROFILE) $l.WorkingDirectory
     $want = [ordered]@{ DisplayName='RoboPaste'; DisplayVersion=$ScriptVersion.Substring(1); Publisher='Rubin IT and pupontech'
         DisplayIcon="$env:SystemRoot\System32\shell32.dll,-16763"; InstallLocation=$AppDir; URLInfoAbout='https://github.com/pupontech/RoboPaste'
         UninstallString="`"$con`" $run -Uninstall -Ask"; NoModify=1; NoRepair=1; EstimatedSize=[int][Math]::Ceiling((Get-Item -LiteralPath $target).Length / 1KB) }

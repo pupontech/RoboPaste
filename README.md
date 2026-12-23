@@ -27,16 +27,26 @@ Windows 11, no administrator password required. Not tested on Windows 10.
 1. Download the zip from the [latest release](https://github.com/pupontech/RoboPaste/releases/latest) (or clone this repo).
 2. Right-click the zip and choose **Extract All**.
 3. Open the extracted folder and double-click **START HERE.bat**.
-4. Click **Add to right-click menu**.
+4. Click **Install**. You can delete the downloaded folder afterwards.
 
-![The RoboPaste setup window with the Add to right-click menu button highlighted](screenshots/setup.png)
+![The RoboPaste setup window with the Install button highlighted](screenshots/setup.png)
 
-To update later, download the new zip, extract it, and open **START HERE.bat**. It replaces the older copy in the right-click menu by itself. The version number is shown at the top of the window.
+Installing adds **Paste with Robocopy** to the right-click menu and **RoboPaste** to the Start menu and to **Installed apps** in Windows Settings. It is for your Windows user only and needs no administrator password.
+
+## Updates
+
+Open **RoboPaste** from the Start menu and click **Check for updates**. If there is a newer version, the button changes to **Update to** that version, and one more click installs it.
+
+RoboPaste also checks by itself once a week, when one of its windows opens. It only tells you about a new version and never installs one without a click. Untick **Check for updates once a week** to turn that off.
+
+The check asks GitHub for the latest release and sends nothing about you or your PC. A download is installed only if it matches the checksum GitHub lists for it.
+
+Versions before 0.5 have no update button: download the new zip once, extract it, and open **START HERE.bat**. It replaces the older copy by itself.
 
 ## Everyday use
 
 1. Select files or folders in Explorer and press **Ctrl+C**.
-2. Right-click the destination folder.
+2. Right-click the destination folder, or the empty space inside it.
 3. Click **Show more options**, then **Paste with Robocopy**.
 
 You can also open **START HERE.bat** directly and pick or drag-and-drop files in the window. When the copy finishes, RoboPaste compares file sizes and timestamps at the destination and reports **Copy finished**.
@@ -76,7 +86,7 @@ An antivirus program can also block RoboPaste, because it runs PowerShell withou
 
 ## Uninstall
 
-Open **START HERE.bat**, click **Remove from right-click menu**, and delete the folder. RoboPaste keeps its files per user under `%LOCALAPPDATA%\RIT-RoboPaste`. Removing it from the menu deletes them, and the folder too if nothing else is in it.
+Open **RoboPaste** from the Start menu and click **Uninstall**, or uninstall it from **Installed apps** in Windows Settings. That removes everything RoboPaste put on the PC, including its folder `%LOCALAPPDATA%\RIT-RoboPaste` if nothing else is in it.
 
 ## License
 

@@ -2,9 +2,11 @@
 RoboPaste - a TeraCopy-style copy window on top of Windows' own robocopy.
 
   Copy files in Explorer (Ctrl+C), right-click the destination folder, "Paste with Robocopy".
-  Started with no arguments it opens the same window with pickers and the right-click menu buttons.
+  Started with no arguments it opens the same window with pickers and the install and update buttons.
 
 RULES
+  - Goes online for one thing: asking GitHub for the latest release, once a week when a window opens (can be switched
+    off) or on a click. Sends nothing about the PC or the user. An update is only installed after a click.
   - Robocopy only ever copies. Never /MIR, /PURGE, /MOV or /MOVE. This script deletes in two cases only:
     1. After Cancel, the unfinished files this same copy had just created (they already show their full size,
        so they would look complete).
@@ -43,7 +45,7 @@ function Show-StartError($Err) {
 # Any error that stops the script ends up here. Tests get the plain error instead of a box.
 trap { if ($LibOnly -or $ResultFile) { break }; Show-StartError $_; exit 1 }
 
-$ScriptVersion = 'v0.4'
+$ScriptVersion = 'v0.5'
 $Threads = 8                  # files at once; 1 when either side is a hard drive or a USB stick / SD card
 $BigFileAverage = 8MB         # average file size from which unbuffered copying (/J) is used
 $AppDir = if ($env:ROBOPASTE_APPDIR) { $env:ROBOPASTE_APPDIR } else { Join-Path $env:LOCALAPPDATA 'RIT-RoboPaste' }   # the variable is for tests
@@ -512,7 +514,7 @@ function Install-Menu {
     try {
         [void][IO.Directory]::CreateDirectory($StartMenuDir)
         $link = (New-Object -ComObject WScript.Shell -ErrorAction Stop).CreateShortcut((Join-Path $StartMenuDir 'RoboPaste.lnk'))
-        $link.TargetPath = $con; $link.Arguments = $run; $link.IconLocation = $icon; $link.WorkingDirectory = $AppDir
+        $link.TargetPath = $con; $link.Arguments = $run; $link.IconLocation = $icon; $link.WorkingDirectory = $env:USERPROFILE
         $link.Save()
     } catch { }
     $size = 0; foreach ($f in [IO.Directory]::GetFiles($AppDir, 'RoboPaste*')) { $size += (New-Object IO.FileInfo $f).Length }
@@ -737,12 +739,12 @@ function Receive-UpdateJob($job) {
 }
 
 if ($LibOnly) { return }
-if ($Install)   { Install-Menu;   'Added "Paste with Robocopy" to the right-click menu.'; return }
+if ($Install)   { Install-Menu;   'RoboPaste is installed: "Paste with Robocopy" is in the right-click menu.'; return }
 if ($Uninstall) {
     if ($Ask -and (Show-Box 'Remove RoboPaste from this PC?' 'YesNo' 'Question') -ne 'Yes') { return }
     Uninstall-Menu
     if ($Ask) { [void](Show-Box 'RoboPaste was removed from this PC.' 'OK' 'Information') }
-    'Removed "Paste with Robocopy" from the right-click menu.'; return }
+    'RoboPaste was removed from this PC.'; return }
 $front = [RoboPaste.Native]::GetForegroundWindow()     # the window the click came from, see TakeFront
 
 # Sharp on every monitor: must run before WPF loads.
@@ -1028,7 +1030,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
             <TextBlock x:Name="MenuText" Style="{StaticResource Text.Muted}" Margin="0,4,0,12"/>
             <StackPanel Orientation="Horizontal">
               <Button x:Name="BtnMenu" VerticalAlignment="Center"/>
-              <Button x:Name="BtnMenuRemove" Style="{StaticResource Button.Secondary}" VerticalAlignment="Center" Visibility="Collapsed" Content="Remove from right-click menu"/>
+              <Button x:Name="BtnMenuRemove" Style="{StaticResource Button.Secondary}" VerticalAlignment="Center" Visibility="Collapsed" Content="Uninstall"/>
             </StackPanel>
           </StackPanel>
         </Border>
@@ -1048,6 +1050,16 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
           </StackPanel>
         </Grid>
       </StackPanel>
+    </Border>
+    <!-- updates -->
+    <Border x:Name="UpdateCard" Style="{StaticResource Card}" Padding="18,10" Margin="0,0,0,12" Visibility="Collapsed">
+      <DockPanel>
+        <Button x:Name="BtnUpdate" DockPanel.Dock="Right" Style="{StaticResource Button.Secondary}" Margin="12,0,-8,0" VerticalAlignment="Center" Content="Check for updates"/>
+        <StackPanel VerticalAlignment="Center">
+          <TextBlock x:Name="UpdateText" TextWrapping="Wrap"/>
+          <CheckBox x:Name="UpdateWeekly" Margin="0,6,0,0" Foreground="{DynamicResource Brush.Muted}" Content="Check for updates once a week"/>
+        </StackPanel>
+      </DockPanel>
     </Border>
     <!-- status -->
     <Border x:Name="StatusCard" Style="{StaticResource Card}" Padding="18,14">
@@ -1132,12 +1144,12 @@ function Set-Phase([string]$Phase) {
     if ($setup) {
         # One main (blue) button at a time: the menu until it is added and up to date, then Copy.
         $added = Test-Menu; $old = $added -and -not (Test-MenuCurrent); $ready = $added -and -not $old
-        $ui.MenuHead.Text = if ($old) { 'Update RoboPaste in your right-click menu' } elseif ($added) { 'RoboPaste is in your right-click menu' } else { 'Add RoboPaste to your right-click menu' }
-        $ui.MenuText.Text = if ($old) { "The right-click menu still uses an older version of RoboPaste. Update it to use this one ($ScriptVersion)." }
-                            elseif ($added) { 'Copy files with Ctrl+C, right-click the destination folder, then choose "Paste with Robocopy". If the menu is short, click "Show more options" first.' }
-                            else { 'Do this once. Then copy files with Ctrl+C, right-click the destination folder and choose "Paste with Robocopy".' }
+        $ui.MenuHead.Text = if ($old) { 'Update the installed RoboPaste' } elseif ($added) { 'RoboPaste is installed' } else { 'Install RoboPaste on this PC' }
+        $ui.MenuText.Text = if ($old) { "An older version is installed. Update it to this one ($ScriptVersion)." }
+                            elseif ($added) { 'Copy (Ctrl+C) or cut (Ctrl+X) files, right-click the destination folder or the empty space inside it, then choose "Paste with Robocopy". If the menu is short, click "Show more options" first.' }
+                            else { 'Do this once. It adds "Paste with Robocopy" to the right-click menu of folders, and RoboPaste to the Start menu. You can delete the downloaded folder afterwards.' }
         $ui.BtnMenu.Tag = if ($ready) { 'remove' } else { 'install' }     # what a click does: always what the button says
-        $ui.BtnMenu.Content = if ($old) { 'Update right-click menu' } elseif ($added) { 'Remove from right-click menu' } else { 'Add to right-click menu' }
+        $ui.BtnMenu.Content = if ($old) { 'Update' } elseif ($added) { 'Uninstall' } else { 'Install' }
         $ui.BtnMenu.Style = $win.FindResource($(if ($ready) { 'Button.Secondary' } else { 'Button.Primary' }))
         $ui.BtnStart.Style = $win.FindResource($(if ($ready) { 'Button.Primary' } else { 'Button.Secondary' }))
         Show-Part 'BtnMenuRemove' $old
@@ -1145,6 +1157,67 @@ function Set-Phase([string]$Phase) {
         $ui.MenuBox.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, "Brush.${tone}Bg")
         $ui.MenuBox.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, "Brush.${tone}Border")
     }
+    Show-Update
+}
+# ---- updates: $U.Step is '' (nothing going on), check, download or install ----
+$U = @{ Step=''; Job=$null; Asked=$false; Release=$null; Folder=''; Proc=$null; Text=''; Done=$false; Go=$false; Settings=Get-UpdateSettings }
+function Show-Update {
+    # Only for an installed RoboPaste: that is the copy an update replaces. After a paste only when there is something to say.
+    $new = -not $U.Done -and (Test-Newer $U.Settings.Latest); $setup = $S.Phase -eq 'setup'
+    Show-Part 'UpdateCard' ((Test-Menu) -and ($setup -or ($S.Phase -eq 'done' -and ($new -or $U.Asked))))
+    Show-Part 'UpdateWeekly' $setup
+    $ui.UpdateCard.Margin = if ($setup) { '0' } else { '0,0,0,12' }
+    $ui.UpdateWeekly.IsChecked = $U.Settings.Check
+    $ui.UpdateText.Text = if ($U.Step -eq 'check') { 'Asking GitHub for the latest version...' }
+                          elseif ($U.Step) { "Installing $($U.Settings.Latest)..." }
+                          elseif ($U.Text) { $U.Text }
+                          elseif ($new) { "RoboPaste $($U.Settings.Latest) is available. This is $ScriptVersion." }
+                          elseif ($U.Settings.LastCheck) { "RoboPaste $ScriptVersion was the latest version at the last check." }
+                          else { "This is RoboPaste $ScriptVersion." }
+    $ui.BtnUpdate.Content = if ($new) { "Update to $($U.Settings.Latest)" } else { 'Check for updates' }
+    $ui.BtnUpdate.IsEnabled = -not $U.Step; Show-Part 'BtnUpdate' (-not $U.Done)
+    $ui.BtnMenu.IsEnabled = $ui.BtnMenuRemove.IsEnabled = $U.Step -notin 'download','install'
+}
+function Start-Update([string]$Step, [bool]$Asked) {
+    # Asked: by a click. The weekly check says nothing when it fails and tries again the next time a window opens.
+    $U.Asked = $Asked; $U.Text = ''
+    try {
+        if ($Step -eq 'download') {
+            $U.Folder = Join-Path ([IO.Path]::GetTempPath()) ('RoboPaste-update-' + [guid]::NewGuid().ToString('N'))
+            $U.Job = Start-UpdateJob 'download' $U.Release $U.Folder
+        } else { $U.Job = Start-UpdateJob 'check' }
+        $U.Step = $Step
+    } catch { Stop-Update "That did not work: $($_.Exception.Message)" }
+    Show-Update
+}
+function Stop-Update([string]$Text) {
+    $U.Step = ''; $U.Job = $null; $U.Proc = $null; $U.Text = if ($U.Asked) { $Text } else { '' }
+    if ($U.Folder) { try { [IO.Directory]::Delete($U.Folder, $true) } catch { }; $U.Folder = '' }
+    Show-Update
+}
+function Update-Update {
+    if ($U.Step -eq 'install') {
+        if (-not $U.Proc.HasExited) { return }
+        # Judged by what is installed now, not by the exit code alone.
+        $ok = $false; try { $ok = $U.Proc.ExitCode -eq 0 -and [IO.File]::ReadAllText((Join-Path $AppDir 'RoboPaste.ps1')).Contains("`$ScriptVersion = '$($U.Release.Tag)'") } catch { }
+        $U.Done = $ok
+        Stop-Update $(if ($ok) { "RoboPaste $($U.Release.Tag) is installed. It is used from the next time RoboPaste opens." } else { 'The update could not be installed. The version you have still works.' })
+        return
+    }
+    $r = Receive-UpdateJob $U.Job; if (-not $r) { return }
+    if (-not $r.Ok) { Stop-Update $r.Error; return }
+    if ($U.Step -eq 'check') {
+        $U.Release = $r.Release; $U.Settings.Latest = $r.Release.Tag; $U.Settings.LastCheck = [datetime]::UtcNow.ToString('o'); Save-UpdateSettings $U.Settings
+        if ($U.Go -and (Test-Newer $r.Release.Tag)) { $U.Go = $false; Start-Update 'download' $true; return }
+        Stop-Update $(if (Test-Newer $r.Release.Tag) { '' } else { "RoboPaste $ScriptVersion is the latest version." })
+        return
+    }
+    # The new version installs itself, so it can also change what installing means.
+    $a = '-NoProfile -ExecutionPolicy Bypass -STA -File ' + (ConvertTo-Arg $r.Path) + ' -Install'
+    try {
+        $U.Proc = Start-Process (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $a -WindowStyle Hidden -PassThru
+        [void]$U.Proc.Handle; $U.Step = 'install'     # without the handle there is no exit code later
+    } catch { Stop-Update "The update could not be started: $($_.Exception.Message)" }
 }
 function Set-Note([string]$Text, [ValidateSet('Info','Success','Warning','Danger')][string]$Tone = 'Info') {
     $ui.Note.Text = $Text; Show-Part 'NoteBox' ([bool]$Text)
@@ -1388,12 +1461,16 @@ $ui.BtnCopyText.Add_Click({ try { [Windows.Forms.Clipboard]::SetText($ui.Note.Te
 $ui.BtnOpen.Add_Click({ Start-Process explorer.exe -ArgumentList ('"' + $S.Dest + '"') })
 $ui.BtnClose.Add_Click({ if ($S.Phase -in 'scan','ask','copy','paused','check') { Stop-Copy } else { $win.Close() } })
 function Update-Menu([string]$Action) {
-    try { if ($Action -eq 'remove') { Uninstall-Menu } else { Install-Menu }; Set-Note '' }
+    try { if ($Action -eq 'remove') { Uninstall-Menu; $U.Settings = Get-UpdateSettings } else { Install-Menu }; Set-Note '' }
     catch { Set-Note "That did not work: $($_.Exception.Message)" 'Danger' }
     Set-Phase 'setup'
 }
 $ui.BtnMenu.Add_Click({ Update-Menu $ui.BtnMenu.Tag })
 $ui.BtnMenuRemove.Add_Click({ Update-Menu 'remove' })
+# What a week-old check said may be out of date, so an update always starts with a fresh one.
+$ui.BtnUpdate.Add_Click({ $U.Go = Test-Newer $U.Settings.Latest; Start-Update 'check' $true })
+$keep = { if ($U.Settings.Check -ne [bool]$ui.UpdateWeekly.IsChecked) { $U.Settings.Check = [bool]$ui.UpdateWeekly.IsChecked; Save-UpdateSettings $U.Settings } }
+$ui.UpdateWeekly.Add_Checked($keep); $ui.UpdateWeekly.Add_Unchecked($keep)     # not Click: screen readers toggle without one
 $win.Add_DragOver({ param($o,$e) $e.Effects = if ($S.Phase -eq 'setup' -and $e.Data.GetDataPresent('FileDrop')) { 'Copy' } else { 'None' }; $e.Handled = $true })
 $win.Add_Drop({ param($o,$e) if ($S.Phase -eq 'setup') { $S.Sources = @($e.Data.GetData('FileDrop')); $S.WasCut=$false; Show-Paths } })
 $win.Add_Closing({ param($o,$e)
@@ -1415,6 +1492,7 @@ $timer.Add_Tick({
             'clear' { $ui.Left.Text = '{0:N0} removed' -f $S.Scan.Removed; if ($S.Scan.Done) { Complete-Clear } }
         }
     } catch { if ($S.Proc -and -not $S.Proc.HasExited) { try { $S.Proc.Kill() } catch { } }; $S.Proc = $null; Stop-Work 'failed' "Something went wrong in this window: $($_.Exception.Message)" $_.ScriptStackTrace }
+    if ($U.Step) { try { Update-Update } catch { Stop-Update "The update did not work: $($_.Exception.Message)" } }
     if ($ShotFile) {
         $win.UpdateLayout(); $r = New-Object Windows.Media.Imaging.RenderTargetBitmap ([int]$win.Content.ActualWidth + 32), ([int]$win.Content.ActualHeight + 26), 96, 96, ([Windows.Media.PixelFormats]::Pbgra32)
         $r.Render($win); $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder; $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($r))
@@ -1427,6 +1505,7 @@ $timer.Add_Tick({
 })
 $win.Add_ContentRendered({
     $timer.Start()
+    if (-not $ResultFile -and (Test-Menu) -and (Test-UpdateDue $U.Settings ([datetime]::UtcNow))) { Start-Update 'check' $false }
     [RoboPaste.Native]::TakeFront((New-Object Windows.Interop.WindowInteropHelper $win).Handle, $front)
 })
 
@@ -1438,7 +1517,9 @@ if ($Dest) { $S.Dest = Get-RealDest $Dest ([RoboPaste.Native]::ParentCommand());
     $updated = $false
     if (-not $ResultFile -and (Test-Menu) -and -not (Test-MenuCurrent)) { try { Install-Menu; $updated = $true } catch { } }
     Set-Phase 'setup'; Show-Paths
-    if ($updated) { Set-Note ("The right-click menu was updated to this version ($ScriptVersion)." + $(if ($S.WasCut) { ' The files on the clipboard were cut, so they will be moved.' } else { '' })) 'Success' }
+    if ($updated) { Set-Note ("The installed RoboPaste was updated to this version ($ScriptVersion)." + $(if ($S.WasCut) { ' The files on the clipboard were cut, so they will be moved.' } else { '' })) 'Success' }
 }
 [void]$win.ShowDialog()
 $timer.Stop(); Close-Log
+# PowerShell would wait for a request that is still under way before it ends.
+if ($U.Job) { [Environment]::Exit(0) }
