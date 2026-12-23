@@ -1,5 +1,7 @@
 # RoboPaste
 
+![Paste with Robocopy at the top of the right-click menu in a folder](screenshots/right-click.png)
+
 RoboPaste puts a simple copy window on top of Windows `robocopy`. Copy files in Explorer with **Ctrl+C** (or cut them with **Ctrl+X**), right-click the destination folder, and choose **Paste with Robocopy**. It shows progress and speed, asks before overwriting changed files, and checks that every file arrived with the right size and date.
 
 ![The RoboPaste window copying 30 files with progress bar, speed, and time remaining](screenshots/main.png)
