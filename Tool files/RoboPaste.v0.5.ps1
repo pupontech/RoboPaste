@@ -73,6 +73,7 @@ namespace RoboPaste {
       [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string Alt;
     }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr FindFirstFileW(string p, out FindData d);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr FindFirstFileExW(string p, int level, out FindData d, int op, IntPtr filter, int flags);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool FindNextFileW(IntPtr h, out FindData d);
     [DllImport("kernel32.dll")] static extern bool FindClose(IntPtr h);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool DeleteFileW(string p);
@@ -153,9 +154,13 @@ namespace RoboPaste {
     static long Time(FindData f) { return ((long)f.wH << 32) | f.wL; }
 
     static bool List(string dir, List<FindData> all, out int err) {
-      FindData f; err = 0;
-      IntPtr h = FindFirstFileW(Join(Long(dir), "*"), out f);
-      if (h == Bad) { err = Marshal.GetLastWin32Error(); return err == 2; }
+      FindData f; err = 0; string q = Join(Long(dir), "*");
+      // 1 = no short (8.3) names, 2 = many entries per round trip: both make a big folder list faster, most of all on a
+      // network share. A file system that does not know this way of asking gets the plain one.
+      IntPtr h = FindFirstFileExW(q, 1, out f, 0, IntPtr.Zero, 2);
+      if (h == Bad) { err = Marshal.GetLastWin32Error(); if (err == 1 || err == 50 || err == 87 || err == 124) { h = FindFirstFileW(q, out f); if (h == Bad) err = Marshal.GetLastWin32Error(); } }
+      if (h == Bad) return err == 2;
+      err = 0;
       do { if (f.Name != "." && f.Name != "..") all.Add(f); } while (FindNextFileW(h, out f));
       int e = Marshal.GetLastWin32Error(); FindClose(h);
       if (e != 18) { err = e; return false; }
@@ -1276,9 +1281,9 @@ function Clear-CutClipboard {
 function Move-Whole($Plan) {
     # Cut and paste on one drive: Windows only renames, so nothing has to be copied. Only for items whose name is
     # still free at the destination; what is left over is copied, checked and then removed like any other move.
-    $rest = @()
-    foreach ($i in $Plan.Items) { if ([RoboPaste.Native]::Rename($i.Source, $i.Target)) { $S.Renamed++ } else { $rest += $i } }
-    $Plan.Items = $rest
+    $rest = New-Object Collections.ArrayList
+    foreach ($i in $Plan.Items) { if ([RoboPaste.Native]::Rename($i.Source, $i.Target)) { $S.Renamed++ } else { [void]$rest.Add($i) } }
+    $Plan.Items = $rest.ToArray()
 }
 
 function Start-Work {
@@ -1346,8 +1351,12 @@ function Read-Log {
         if (-not [IO.File]::Exists($S.LogPath)) { return }
         try { $S.Log = New-Object IO.StreamReader ([IO.File]::Open($S.LogPath,'Open','Read','ReadWrite,Delete')), ([Text.Encoding]::Unicode) } catch { return }
     }
-    $lines = ($S.Tail + $S.Log.ReadToEnd()) -split "\r?\n"; $S.Tail = $lines[-1]
-    for ($n = 0; $n -lt $lines.Count - 1; $n++) {
+    $text = $S.Tail + $S.Log.ReadToEnd(); if (-not $text) { return }
+    $lines = $text -split "\r?\n"; $S.Tail = $lines[-1]
+    # With many small files this is thousands of lines per tick. Only the newest name is ever shown, so without an error
+    # in this piece the last few lines are enough.
+    $n = if ($text.Contains('(0x')) { 0 } else { [Math]::Max(0, $lines.Count - 51) }
+    for (; $n -lt $lines.Count - 1; $n++) {
         $l = $lines[$n]
         if ($l -match '\(0x[0-9A-Fa-f]{8}\)\s+(.+)$') { if ($S.Errors.Count -lt 200) { $why = if ($n + 1 -lt $lines.Count) { $lines[$n+1].Trim() } else { '' }; $S.Errors[$Matches[1].Trim()] = $why } }
         elseif ($l -match '\t\s*\d+\t(.+?)\s*$') { $S.Name = $Matches[1] }
@@ -1355,8 +1364,10 @@ function Read-Log {
 }
 function Close-Log { if ($S.Log) { $S.Log.Dispose(); $S.Log = $null }; if ($S.LogPath -and [IO.File]::Exists($S.LogPath)) { try { [IO.File]::Delete($S.LogPath) } catch { } } }
 function Update-Copy {
-    $w = [RoboPaste.Native]::Written($S.Proc.Handle); if ($w -gt $S.Cur) { $S.Cur = $w }
     Read-Log
+    # Everything robocopy wrote, and that includes its own log: with many small files the log is a good part of it.
+    $w = [RoboPaste.Native]::Written($S.Proc.Handle); if ($w -ge 0 -and $S.Log) { $w -= $S.Log.BaseStream.Length }
+    if ($w -gt $S.Cur) { $S.Cur = $w }
     $done = [Math]::Min($S.Base + $S.Cur, $S.Total); $t = $S.Clock.Elapsed.TotalSeconds
     $S.Rate.Enqueue(@($t,$done)); while ($S.Rate.Count -gt 20) { [void]$S.Rate.Dequeue() }
     $old = $S.Rate.Peek(); $speed = if ($t - $old[0] -gt 0.4) { ($done - $old[1]) / ($t - $old[0]) } else { 0 }
@@ -1478,7 +1489,7 @@ $ui.BtnPause.Add_Click({
 })
 $ui.BtnCopyText.Add_Click({ try { [Windows.Forms.Clipboard]::SetText($ui.Note.Text + "`r`n" + $ui.Details.Text) } catch { } })
 $ui.BtnOpen.Add_Click({ Start-Process explorer.exe -ArgumentList ('"' + $S.Dest + '"') })
-$ui.BtnClose.Add_Click({ if ($S.Phase -in 'scan','ask','copy','paused','check') { Stop-Copy } else { $win.Close() } })
+$ui.BtnClose.Add_Click({ if ($S.Phase -in 'scan','ask','copy','paused','check','clear') { Stop-Copy } else { $win.Close() } })
 function Update-Menu([string]$Action) {
     try { if ($Action -eq 'remove') { Uninstall-Menu; $U.Go = $false; $U.Settings = Get-UpdateSettings } else { Install-Menu }; Set-Note '' }
     catch { Set-Note "That did not work: $($_.Exception.Message)" 'Danger' }
@@ -1494,8 +1505,10 @@ $win.Add_DragOver({ param($o,$e) $e.Effects = if ($S.Phase -eq 'setup' -and $e.D
 $win.Add_Drop({ param($o,$e) if ($S.Phase -eq 'setup') { $S.Sources = @($e.Data.GetData('FileDrop')); $S.WasCut=$false; Show-Paths } })
 $win.Add_Closing({ param($o,$e)
     if ($S.Phase -in 'copy','paused') {
-        if ([Windows.MessageBox]::Show($win,'A copy is still running. Cancel it?','RoboPaste','YesNo','Question') -eq 'Yes') { $S.CloseAfter = $true; Stop-Copy }
-        if ($S.Phase -ne 'done') { $e.Cancel = $true }
+        # The copy goes on while the question is open and can be over by the time it is answered.
+        $yes = [Windows.MessageBox]::Show($win,'A copy is still running. Cancel it?','RoboPaste','YesNo','Question') -eq 'Yes'
+        if ($yes -and $S.Phase -ne 'done') { $S.CloseAfter = $true; Stop-Copy }
+        if (-not $yes -or $S.Phase -ne 'done') { $e.Cancel = $true }
     } elseif ($S.Phase -eq 'tidy') { $S.CloseAfter = $true; $e.Cancel = $true
     } elseif ($S.Scan) { $S.Scan.Cancel = $true }
 })
@@ -1541,7 +1554,7 @@ if ($Dest) { $S.Dest = Get-RealDest $Dest ([RoboPaste.Native]::ParentCommand());
 [void]$win.ShowDialog()
 $timer.Stop(); Close-Log
 # PowerShell would wait for a request that is still under way before it ends.
-if ($U.Job) {
+if ($U.Job -or @($UpdateAbandoned | Where-Object { -not $_.Handle.IsCompleted }).Count) {
     if ($U.Step -eq 'download') { try { [IO.Directory]::Delete($U.Folder, $true) } catch { } }
     [Environment]::Exit(0)
 }
