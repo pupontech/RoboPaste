@@ -42,7 +42,7 @@ function Show-StartError($Err) {
 # Any error that stops the script ends up here. Tests get the plain error instead of a box.
 trap { if ($LibOnly -or $ResultFile) { break }; Show-StartError $_; exit 1 }
 
-$ScriptVersion = 'v0.3'
+$ScriptVersion = 'v0.4'
 $Threads = 8                  # files at once; 1 when either side is a hard drive or a USB stick / SD card
 $BigFileAverage = 8MB         # average file size from which unbuffered copying (/J) is used
 $AppDir = if ($env:ROBOPASTE_APPDIR) { $env:ROBOPASTE_APPDIR } else { Join-Path $env:LOCALAPPDATA 'RIT-RoboPaste' }   # the variable is for tests
@@ -484,7 +484,10 @@ function Install-Menu {
     foreach ($k in $MenuKeys) {
         $var = if ($k -like '*Background*') { '%V' } else { '%1' }
         $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($k)
-        $key.SetValue('MUIVerb', 'Paste with Robocopy'); $key.SetValue('MultiSelectModel', 'Single'); $key.SetValue('Position', 'Top'); $key.SetValue('Icon', 'shell32.dll,-16763')
+        $key.SetValue('MUIVerb', 'Paste with Robocopy'); $key.SetValue('Position', 'Top'); $key.SetValue('Icon', 'shell32.dll,-16763')
+        # Single = only shown with exactly one item selected. In the empty space of a folder nothing is, so there it hides
+        # the entry altogether. Versions up to v0.3 set it there too, so take it out as well.
+        if ($k -like '*Background*') { $key.DeleteValue('MultiSelectModel', $false) } else { $key.SetValue('MultiSelectModel', 'Single') }
         $cmd = $key.CreateSubKey('command')
         $cmd.SetValue('', "`"$con`" --headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -STA -File `"$target`" -Dest `"$var\.`"")
         $cmd.Close(); $key.Close()
