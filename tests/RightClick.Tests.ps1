@@ -108,6 +108,7 @@ public static class Windows32 {
     }, IntPtr.Zero);
     title = text; return found;
   }
+  [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
   public static void Close(IntPtr h) { PostMessageW(h, 0x10, IntPtr.Zero, IntPtr.Zero); }   // WM_CLOSE
 }
 '@
@@ -152,21 +153,33 @@ function Test-Click([string]$Name, [string]$Target, [bool]$Background, [string]$
     [IO.File]::WriteAllText("$src\a folder\inner\two.txt", "two $([guid]::NewGuid())")
     $want = Get-Content64 $src
     Set-ClipFiles @("$src\loose file.txt", "$src\a folder") $(if ($Move) { 2 } else { 5 })
+    $serial = [Windows32]::GetClipboardSequenceNumber()
     try { [RightClick]::Invoke($Target, $Background, $label) }
     catch { $script:failed++; "FAIL  $Name  (could not invoke through COM: $($_.Exception.GetBaseException().Message))"; return }
 
     $verb = if ($Move) { 'Move' } else { 'Copy' }
     $clock = [Diagnostics.Stopwatch]::StartNew(); $window = [IntPtr]::Zero; $title = ''; $seen = @()
-    while ($clock.Elapsed.TotalSeconds -lt 30) {
-        $ours = Get-Ours
+    while ($clock.Elapsed.TotalSeconds -lt 90) {      # a busy PC can need half a minute to open a window
+        $ours = @(Get-Ours)
         if ($ours.Count) { $seen = $ours } elseif ($seen.Count -or $clock.Elapsed.TotalSeconds -gt 10) { break }
         foreach ($p in @($ours | Where-Object Name -eq 'powershell.exe')) { $window = [Windows32]::Find($p.ProcessId, [ref]$title) }
         if ($title -match '(finished|failed|cancelled|with problems) - RoboPaste$') { break }
+        # Back at the start screen means refused: no need to wait any longer.
+        if ($window -ne [IntPtr]::Zero -and $title -ceq 'RoboPaste' -and $clock.Elapsed.TotalSeconds -gt 40) { break }
         Start-Sleep -Milliseconds 200
     }
+    $says = ''
+    if ($window -ne [IntPtr]::Zero -and $title -cnotmatch 'finished - ') {
+        try {
+            Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+            $says = @([Windows.Automation.AutomationElement]::FromHandle($window).FindAll('Descendants', (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ControlTypeProperty), ([Windows.Automation.ControlType]::Text))) | ForEach-Object { $_.Current.Name }) -join ' / '
+        } catch { $says = "unreadable: $($_.Exception.Message)" }
+        $says += $(if ([Windows32]::GetClipboardSequenceNumber() -ne $serial) { ' [the clipboard was changed by another program]' } else { ' [clipboard unchanged]' })
+    }
+    $state = "$(if ($ours.Count) { 'still running' } else { 'ended' }) after $([int]$clock.Elapsed.TotalSeconds) s"
     $command = "$(@($seen | Where-Object Name -eq 'powershell.exe')[0].CommandLine)" -replace '^.* -Dest ', '-Dest '
     $got = Get-Difference $want (Get-Content64 $Holds)
-    Assert "$Name`: window says '$verb finished'" ($title -ceq "$verb finished - RoboPaste") "title '$title', started: $(if ($seen.Count) { $command } else { 'nothing' })"
+    Assert "$Name`: window says '$verb finished'" ($title -ceq "$verb finished - RoboPaste") "title '$title', $state, window: $says, started: $(if ($seen.Count) { $command } else { 'nothing' })"
     Assert "$Name`: the files are there, same content" (-not $got) $got
     $left = Get-Content64 $src
     if ($Move) { Assert "$Name`: the originals are gone" ($left.Count -eq 0) ($left.Keys -join ', ') }

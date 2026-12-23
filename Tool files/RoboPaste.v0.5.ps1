@@ -1130,7 +1130,7 @@ if ($Theme -eq 'System') { try { $dark = (Get-ItemProperty 'HKCU:\Software\Micro
 if ($dark) { $d = $win.Resources['Theme.Dark']; foreach ($k in @($d.Keys)) { $win.Resources[$k] = $d[$k] } }
 $S = @{ Phase='setup'; Sources=@(); Dest=''; Plan=$null; Scan=$null; Jobs=@(); JobNo=0; Proc=$null; Log=$null; LogPath=''; Tail=''; Base=0L; Cur=0L
         Total=0L; Mode='overwrite'; Errors=[ordered]@{}; Seen=0L; Clock=$null; Rate=New-Object Collections.Queue; KeepDiff=0L; WasCut=$false; Stopped=$false; Exit=0; Outcome=''
-        Name=''; Fresh=$null; Count=0; CloseAfter=$false; Sides=@(); Dst=$false; Renamed=0; Removed=0L; DoneMsg=''; ClipFirst='' }
+        Name=''; Fresh=$null; Count=0; CloseAfter=$false; Sides=@(); Dst=$false; Renamed=0; Removed=0L; DoneMsg=''; ClipFirst=''; ClipBusy=$false }
 function Get-Verb { if ($S.WasCut) { 'Move' } else { 'Copy' } }
 
 function Show-Part([string]$Name, [bool]$On) { $ui[$Name].Visibility = if ($On) { 'Visible' } else { 'Collapsed' } }
@@ -1247,15 +1247,22 @@ function Show-Paths {
     if ($S.Phase -eq 'setup') { Set-Note $(if ($S.WasCut) { 'These were cut (Ctrl+X), so they will be moved: the originals are removed once every file has arrived and been checked.' } else { '' }) }
 }
 function Get-Clip($data) {
-    $S.WasCut = $false
-    try {
-        if (-not $data) { $data = [Windows.Forms.Clipboard]::GetDataObject() }
-        if (-not $data -or -not $data.GetDataPresent('FileDrop')) { return }
-        $e = $data.GetData('Preferred DropEffect')
-        if ($e -is [IO.Stream]) { $S.WasCut = ($e.ReadByte() -band 2) -ne 0 }
-        $files = $data.GetData('FileDrop'); $S.ClipFirst = "$(@($files)[0])"
-        $files
-    } catch { }
+    # Another program can hold the clipboard for a moment. That must not look like an empty one, so try for some seconds.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $S.WasCut = $false; $S.ClipBusy = $false
+        try {
+            $d = if ($data) { $data } else { [Windows.Forms.Clipboard]::GetDataObject() }
+            if (-not $d -or -not $d.GetDataPresent('FileDrop')) { return }
+            $e = $d.GetData('Preferred DropEffect')
+            if ($e -is [IO.Stream]) { $S.WasCut = ($e.ReadByte() -band 2) -ne 0 }
+            $files = $d.GetData('FileDrop')
+            if ($files) { $S.ClipFirst = "$(@($files)[0])"; return $files }
+        } catch { }
+        $S.WasCut = $false; $S.ClipBusy = $true
+        if ($data -or $clock.Elapsed.TotalSeconds -gt 6) { return }
+        Start-Sleep -Milliseconds 100
+    }
 }
 function Clear-CutClipboard {
     # After a move the clipboard still names files that are gone. Only when it still holds what this move took.
@@ -1276,6 +1283,7 @@ function Move-Whole($Plan) {
 
 function Start-Work {
     $S.Plan = Get-Plan $S.Sources $S.Dest
+    if ($S.ClipBusy -and -not @($S.Sources).Count) { $S.Plan.Error = 'Another program is using the clipboard, so the copied files could not be read. Nothing was copied. Close this window and paste again.' }
     if ($S.Plan.Error) { Set-Phase 'setup'; Show-Paths; $ui.Head.Text = "Cannot $((Get-Verb).ToLower()) this"; Set-Note $S.Plan.Error 'Danger'; $S.Outcome='refused'; return }
     # A whole drive cannot be cut in Explorer, and emptying one is never what a paste should do.
     if ($S.WasCut -and @($S.Plan.Items | Where-Object Root).Count) { $S.WasCut = $false }
