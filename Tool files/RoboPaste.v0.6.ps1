@@ -1535,16 +1535,36 @@ $timer.Add_Tick({
         $win.Close()
     }
 })
+function Get-Sources {
+    $S.Sources = @(if ($ListFile) { Get-Content -LiteralPath $ListFile -Encoding UTF8 } else { Get-Clip })
+    if ($Cut) { $S.WasCut = $true }
+}
+function Start-Paste {
+    # Reading the clipboard and looking at the drives can take seconds (a busy clipboard, a slow share, a sleeping disk),
+    # so it waits until the window is on screen. Cancelled or closed by then: nothing may start, a cut would move files.
+    try {
+        if ($S.Phase -ne 'scan' -or -not $win.IsVisible) { return }
+        Get-Sources
+        if ($S.Phase -ne 'scan' -or -not $win.IsVisible) { return }
+        Start-Work
+    } catch { Stop-Work 'failed' "Something went wrong in this window: $($_.Exception.Message)" $_.ScriptStackTrace }
+}
 $win.Add_ContentRendered({
-    $timer.Start()
-    if (-not $ResultFile -and (Test-Menu) -and (Test-UpdateDue $U.Settings ([datetime]::UtcNow))) { Start-Update 'check' $false }
     [RoboPaste.Native]::TakeFront((New-Object Windows.Interop.WindowInteropHelper $win).Handle, $front)
+    # Below Render and Input, so the first picture is out before this keeps the window busy.
+    [void]$win.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Background, [Action]{
+        if ($Dest) { Start-Paste }
+        $timer.Start()
+        if (-not $ResultFile -and (Test-Menu) -and (Test-UpdateDue $U.Settings ([datetime]::UtcNow))) { Start-Update 'check' $false }
+    })
 })
 
 Set-Note ''; Set-Details ''; $ui.Head.Text = 'What do you want to copy?'
-$S.Sources = @(if ($ListFile) { Get-Content -LiteralPath $ListFile -Encoding UTF8 } else { Get-Clip })
-if ($Cut) { $S.WasCut = $true }
-if ($Dest) { $S.Dest = Get-RealDest $Dest ([RoboPaste.Native]::ParentCommand()); Start-Work } else {
+if ($Dest) {
+    $S.Dest = Get-RealDest $Dest ([RoboPaste.Native]::ParentCommand())
+    $ui.To.Text = $S.Dest; $ui.Head.Text = 'Looking at the files...'; Set-Phase 'scan'     # Start-Paste does the rest
+} else {
+    Get-Sources
     # Opened from a newer download while an older copy is in the right-click menu: replace that copy straight away.
     $updated = $false
     if (-not $ResultFile -and (Test-Menu) -and -not (Test-MenuCurrent)) { try { Install-Menu; $updated = $true } catch { } }

@@ -158,6 +158,18 @@ try {
     $r = Invoke-Window @("$work\w4\src\Set") "$work\w4\src"
     Assert 'window, pasted into its own folder: refused, original untouched' ($r.outcome -eq 'refused' -and [IO.File]::Exists("$work\w4\src\Set\a.txt")) "$($r.outcome)"
 
+    # The window opens before the paste starts. Cancelled or closed in between: nothing may be moved any more.
+    $text = [IO.File]::ReadAllText($tool.FullName); $hook = '    # Below Render and Input, so the first picture'
+    if (-not $text.Contains($hook)) { throw "The script no longer has the line: $hook" }
+    foreach ($do in 'Stop-Copy', '$win.Close()') {
+        $n = if ($do -eq 'Stop-Copy') { 'cancelled' } else { 'closed' }; $early = "$work\$n.ps1"
+        New-File "$work\w7\$n\Set\a.txt" 'AAAA' $base; [void][IO.Directory]::CreateDirectory("$work\w7\dst-$n"); [IO.File]::WriteAllLines("$work\$n.txt", [string[]]"$work\w7\$n\Set")
+        [IO.File]::WriteAllText($early, $text.Replace($hook, "    [IO.File]::WriteAllText('$work\$n.seen', `$S.Phase); $do`n$hook"))
+        $p = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -STA -File `"$early`" -Dest `"$work\w7\dst-$n`" -ListFile `"$work\$n.txt`" -Cut -ResultFile `"$work\$n.json`"" -WindowStyle Hidden -PassThru
+        if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "The window that was $n early did not end" }
+        Assert "window, $n before the paste starts: the window was up first, and nothing is moved" ([IO.File]::ReadAllText("$work\$n.seen") -eq 'scan' -and [IO.File]::Exists("$work\w7\$n\Set\a.txt") -and (Get-Files "$work\w7\dst-$n").Count -eq 0)
+    }
+
     if ($far) {
         # Another drive: copied by robocopy, checked, then removed.
         New-File "$work\w5\src\Set\a.txt" 'AAAA' $base; New-File "$work\w5\src\Set\sub\b.txt" 'BBBB' $base; New-File "$work\w5\src\loose.txt" 'LLLL' $base
