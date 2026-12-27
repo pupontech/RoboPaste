@@ -235,6 +235,56 @@ namespace RoboPaste {
     }
   }
   // What a folder is stored on: network, ssd, hdd, usb or unknown. Only asks Windows; no admin, reads no data.
+  // Counter discovery can block. Only publish text to the dispatcher, never wait on it.
+  public sealed class DiskActivity {
+    public volatile string Text = "Measuring drive activity...";
+    public volatile bool Stop;
+    public DiskActivity(string source, string target) {
+      ThreadPool.QueueUserWorkItem(delegate {
+        Thread.Sleep(500);
+        if (Stop) return;
+        try { Measure(source, target); }
+        catch { Text = "Drive activity unavailable"; }
+      });
+    }
+    static string Instance(string[] names, string drive) {
+      foreach (string name in names)
+        foreach (string part in name.Split(' '))
+          if (drive.Equals(part, StringComparison.OrdinalIgnoreCase)) return name;
+      return null;
+    }
+    public static string Describe(string source, string target, int read, int write, bool shared) {
+      if (shared) {
+        string drives = source == target ? source : source + " and " + target;
+        return (read >= 90 ? "Likely bottleneck: shared disk " : "Shared disk ") + drives + " (" + read + "% active)";
+      }
+      if (read >= 90 && read - write >= 15) return "Likely bottleneck: source " + source + " (" + read + "% active)";
+      if (write >= 90 && write - read >= 15) return "Likely bottleneck: destination " + target + " (" + write + "% active)";
+      return (read >= 90 && write >= 90 ? "Both drives busy" : "No clear drive bottleneck") +
+        "  |  " + source + " " + read + "% active, " + target + " " + write + "% active";
+    }
+    static int Active(System.Diagnostics.PerformanceCounter idle) {
+      return Math.Max(0, Math.Min(100, (int)Math.Round(100 - idle.NextValue())));
+    }
+    void Measure(string source, string target) {
+      string a = Drive.Letter(source), b = Drive.Letter(target);
+      if (a == null || b == null) { Text = "Drive activity unavailable for this path"; return; }
+      string[] names = new System.Diagnostics.PerformanceCounterCategory("PhysicalDisk").GetInstanceNames();
+      string src = Instance(names, a), dst = Instance(names, b);
+      if (src == null || dst == null) { Text = "Drive activity unavailable"; return; }
+      using (var first = new System.Diagnostics.PerformanceCounter("PhysicalDisk", "% Idle Time", src, true))
+      using (var second = src == dst ? null : new System.Diagnostics.PerformanceCounter("PhysicalDisk", "% Idle Time", dst, true)) {
+        first.NextValue();
+        if (second != null) second.NextValue();
+        while (!Stop) {
+          Thread.Sleep(1500);
+          if (Stop) return;
+          int busy = Active(first);
+          Text = Describe(a, b, busy, second == null ? busy : Active(second), second == null);
+        }
+      }
+    }
+  }
   public static class Drive {
     [StructLayout(LayoutKind.Sequential)] struct Query { public int Id, Type, Extra; }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string n, uint a, uint s, IntPtr p, uint c, uint f, IntPtr t);
@@ -254,6 +304,12 @@ namespace RoboPaste {
     static byte[] Ask(IntPtr h, int id, int size) {
       Query q = new Query(); q.Id = id; byte[] o = new byte[size]; int got;
       return DeviceIoControl(h, 0x2D1400, ref q, 12, o, size, out got, IntPtr.Zero) && got >= 9 ? o : null;
+    }
+    public static string Letter(string path) {
+      var root = new System.Text.StringBuilder(1024);
+      if (path.StartsWith(@"\\") || !GetVolumePathNameW(path, root, 1024) || root.Length != 3 ||
+          GetDriveTypeW(root.ToString()) == 4) return null;
+      return root.ToString(0, 2).ToUpperInvariant();
     }
     public static string Kind(string path) {
       System.Text.StringBuilder root = new System.Text.StringBuilder(1024), vol = new System.Text.StringBuilder(128);
@@ -1288,6 +1344,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
           <Grid x:Name="Stats" Margin="0,8,0,0">
             <TextBlock x:Name="Left" FontWeight="SemiBold"/><TextBlock x:Name="Right" HorizontalAlignment="Right"/>
           </Grid>
+          <TextBlock x:Name="Bottleneck" Margin="0,4,0,0" FontWeight="SemiBold" ToolTip="Estimated from physical disk active time, including activity from other apps."/>
           <TextBlock x:Name="Now" Style="{StaticResource Text.Muted}" Margin="0,4,0,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
         <TextBlock x:Name="Hint" Style="{StaticResource Text.Muted}" Margin="0,4,0,0"/>
@@ -1442,6 +1499,8 @@ function Get-Verb { if ($S.WasCut) { 'Move' } else { 'Copy' } }
 function Show-Part([string]$Name, [bool]$On) { $ui[$Name].Visibility = if ($On) { 'Visible' } else { 'Collapsed' } }
 function Set-Phase([string]$Phase) {
     $S.Phase = $Phase
+    Show-Part 'Bottleneck' ($Phase -eq 'copy')
+    if ($Phase -ne 'copy' -and $S.Activity) { $S.Activity.Stop = $true; $S.Activity = $null }
     $setup = $Phase -eq 'setup'; $busy = $Phase -in 'scan','copy','paused','check','tidy','clear'
     Show-Part 'PickFrom' $setup; Show-Part 'PickTo' $setup; Show-Part 'MenuBox' $setup; Show-Part 'NowHead' $setup; Show-Part 'StatusCard' (-not $setup); Show-Part 'BtnStart' $setup
     Show-Part 'Run' ($busy -or $Phase -eq 'done'); Show-Part 'Ask' ($Phase -eq 'ask')
@@ -1701,6 +1760,15 @@ function Start-Copy([string]$Mode) {
     [RoboPaste.Native]::KeepAwake($true)
     Set-Phase 'copy'; Start-NextJob
 }
+function Start-DriveActivity {
+    if ($S.Activity) { $S.Activity.Stop = $true }
+    # Get-Jobs starts each command with the source and target, quoted when needed.
+    $paths = [regex]::Matches($S.Jobs[$S.JobNo - 1], '"[^"]*"|\S+')
+    $source = $paths[0].Value.Trim('"') -replace '\\\\$', '\'
+    $target = $paths[1].Value.Trim('"') -replace '\\\\$', '\'
+    $S.Activity = [RoboPaste.DiskActivity]::new($source, $target)
+    $ui.Bottleneck.Text = $S.Activity.Text
+}
 function Start-NextJob {
     if ($S.JobNo -ge $S.Steps[$S.StepNo].End) { Start-Check; return }
     $i = New-Object Diagnostics.ProcessStartInfo (Join-Path $env:SystemRoot 'System32\robocopy.exe'), ($S.Jobs[$S.JobNo] + ' /UNILOG:"' + $S.LogPath + '"')
@@ -1708,6 +1776,7 @@ function Start-NextJob {
     try { $S.Proc = [Diagnostics.Process]::Start($i); [void]$S.Proc.Handle } catch { Stop-Work 'failed' "Robocopy did not start: $($_.Exception.Message)$(Get-MoveNote)"; return }
     [void][RoboPaste.Native]::KillWithMe($S.Proc.Handle)     # never leave robocopy running on its own when this window dies
     $S.JobNo++; $S.Tail = ''
+    Start-DriveActivity
 }
 function Read-Log {
     if (-not $S.Log) {
@@ -1727,6 +1796,7 @@ function Read-Log {
 }
 function Close-Log { if ($S.Log) { $S.Log.Dispose(); $S.Log = $null }; if ($S.LogPath -and [IO.File]::Exists($S.LogPath)) { try { [IO.File]::Delete($S.LogPath) } catch { } } }
 function Update-Copy {
+    $ui.Bottleneck.Text = $S.Activity.Text
     Read-Log
     # Everything robocopy wrote, and that includes its own log: with many small files the log is a good part of it.
     $w = [RoboPaste.Native]::Written($S.Proc.Handle); if ($w -ge 0 -and $S.Log) { $w -= $S.Log.BaseStream.Length }
@@ -1754,6 +1824,7 @@ function Test-Quick {
 }
 function Get-StepName { $i = $S.Steps[$S.StepNo].Plan.Items; if ($S.Steps.Count -gt 1 -and $i.Count -eq 1) { "`"$($i[0].Leaf)`"" } else { '' } }
 function Start-Check {
+    if ($S.Activity) { $S.Activity.Stop = $true; $S.Activity = $null }
     $S.Clock.Stop(); $plan = $S.Steps[$S.StepNo].Plan
     if ($S.StepNo -eq $S.Steps.Count - 1) { [RoboPaste.Native]::KeepAwake($false) }
     Clear-RootAttributes $plan
@@ -1880,7 +1951,7 @@ $ui.BtnOver.Add_Click({ Start-Copy 'overwrite' }); $ui.BtnNewer.Add_Click({ Star
 $ui.BtnPause.Add_Click({
     if (-not $S.Proc) { return }
     if ($S.Phase -eq 'copy') { if ([RoboPaste.Native]::Suspend($S.Proc.Handle)) { [RoboPaste.Native]::KeepAwake($false); $S.Clock.Stop(); Set-Phase 'paused'; $ui.Left.Text = 'Paused' } }
-    elseif ([RoboPaste.Native]::Resume($S.Proc.Handle)) { [RoboPaste.Native]::KeepAwake($true); $S.Rate.Clear(); $S.Clock.Start(); Set-Phase 'copy' }
+    elseif ([RoboPaste.Native]::Resume($S.Proc.Handle)) { [RoboPaste.Native]::KeepAwake($true); $S.Rate.Clear(); $S.Clock.Start(); Set-Phase 'copy'; Start-DriveActivity }
 })
 $ui.BtnCopyText.Add_Click({ try { [Windows.Forms.Clipboard]::SetText($ui.Note.Text + "`r`n" + $ui.Details.Text) } catch { } })
 $ui.BtnOpen.Add_Click({ Start-Process explorer.exe -ArgumentList ('"' + $S.Dest + '"') })

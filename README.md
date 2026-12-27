@@ -6,6 +6,8 @@ RoboPaste puts a simple copy window on top of Windows `robocopy`. Copy files in 
 
 ![The RoboPaste window copying 30 files with progress bar, speed, and time remaining](screenshots/main.png)
 
+During a copy, RoboPaste shows the likely bottleneck when one physical disk is at least 90% active and at least 15 percentage points busier than the other. It names the source or destination drive and shows its active time. Activity includes other apps. If both paths share a disk, RoboPaste reports that disk once. Network paths and unavailable Windows counters may prevent an estimate.
+
 ## Automatic robocopy flags by drive type
 
 Before starting a copy, RoboPaste checks what kind of storage sits on both the source and destination sides (local SSD, spinning hard drive, USB stick or SD card, or a network share) and picks the flags automatically:

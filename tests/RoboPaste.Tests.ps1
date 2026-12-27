@@ -10,6 +10,11 @@ $failed = 0
 function Assert([string]$Name, [bool]$Ok, [string]$Got = '') {
     if ($Ok) { "PASS  $Name" } else { $script:failed++; "FAIL  $Name" + $(if ($Got) { "  (got: $Got)" } else { '' }) }
 }
+Assert 'Busy source identified' ([RoboPaste.DiskActivity]::Describe('C:', 'D:', 98, 44, $false) -like '*source C:*')
+Assert 'Busy destination identified' ([RoboPaste.DiskActivity]::Describe('C:', 'D:', 32, 97, $false) -like '*destination D:*')
+Assert 'Two busy disks are ambiguous' ([RoboPaste.DiskActivity]::Describe('C:', 'D:', 95, 99, $false) -like 'Both drives busy*')
+Assert 'Low activity does not imply a bottleneck' ([RoboPaste.DiskActivity]::Describe('C:', 'D:', 65, 10, $false) -like 'No clear*')
+Assert 'Partitions on one disk share a bottleneck' ([RoboPaste.DiskActivity]::Describe('C:', 'D:', 99, 99, $true) -like '*shared disk C: and D:*')
 function Wait-Scan($Scan) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while (-not $Scan.Done) { if ($clock.Elapsed.TotalSeconds -gt 30) { throw 'The scan did not finish in 30 seconds' }; Start-Sleep -Milliseconds 20 }
