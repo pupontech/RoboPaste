@@ -123,6 +123,9 @@ try {
         Assert 'Windows copy: asked once, no second question, no RoboPaste window' (-not (Wait-For { Get-Box } 1) -and @(Get-Ours | Where-Object { $_.CommandLine -like '* -Dest *' }).Count -eq 0)
 
         Get-ChildItem -LiteralPath $dest | Remove-Item -Recurse -Force
+        Push-Paste; [void](Wait-For { Get-Box } 5); $front = [RoboPaste.Native]::GetForegroundWindow()
+        if ($front -eq $top) { throw 'The question is not in front' }; [void][Keys]::Press($front, 0xE8, 0x1B)
+        Assert 'Esc: the question goes away and nothing is pasted' ((Wait-For { -not (Get-Box) } 3) -and -not (Wait-For { @(Get-ChildItem -LiteralPath $dest).Count } 1))
         Push-Paste; [void](Wait-For { Get-Box } 5); $box = Get-Box
         (Find-In $box "Remember my choice and don't ask again").GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle(); Push-Button 'RoboPaste'
         Assert 'RoboPaste: it copies' (Wait-For { (Test-Path -LiteralPath "$dest\one.txt") -and (Test-Path -LiteralPath "$dest\set\two.txt") } 20)
