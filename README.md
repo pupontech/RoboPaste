@@ -62,17 +62,19 @@ You can also open **START HERE.bat** directly and pick or drag-and-drop files in
 Press **Ctrl+X** instead of **Ctrl+C** and the paste becomes a move. The window says **Moving** and ends with **Move finished**.
 
 - **Same drive:** Windows renames the files, so nothing is copied and the move takes no time. This applies to items whose name is still free at the destination.
-- **Another drive, or a folder that already exists there:** RoboPaste copies, checks every file, and only then removes the originals. Each original is compared with its copy once more right before it is removed.
+- **Another drive, or a folder that already exists there:** RoboPaste takes the folders you cut one at a time: it copies a folder, checks every file in it, removes the originals, and goes on to the next. Loose files come last, as one group. Each original is compared with its copy once more right before it is removed.
 
 An original stays where it is when:
 
-- the copy had any problem (then nothing at all is removed),
+- the copy of that folder had any problem (then nothing in that folder is removed; the other folders still move),
 - you chose to keep a different file that was already at the destination,
 - the file changed after it was copied,
 - it is a link or junction, which RoboPaste does not copy,
 - both paths lead to the same folder, for example a mapped drive and its share name.
 
-Cancelling a move never removes an original that was not copied and checked. You can also click **Cancel** while the originals are being removed: RoboPaste stops, says how many it removed, and leaves the rest in the old place. By then every file is already at the destination.
+Cancelling a move never removes an original that was not copied and checked. When a move stops early, because of **Cancel** or a problem, the window lists which folders were moved and which are still in the old place. The clipboard then holds only what is left, so you can paste again to finish.
+
+"One at a time" means the folders you selected. If you cut a single folder, its originals are removed once all of it has been copied and checked. The same goes for a selection that holds a folder together with something inside it.
 
 Files picked or dropped in the window are always copied, never moved.
 

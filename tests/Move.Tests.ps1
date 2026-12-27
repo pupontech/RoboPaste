@@ -31,10 +31,10 @@ function Copy-Plan($Plan) {
     }
 }
 # Runs the real window, as the right-click menu does, and gives back what it reported.
-function Invoke-Window([string[]]$Sources, [string]$To, [string]$How = 'ask', [switch]$NoCut) {
+function Invoke-Window([string[]]$Sources, [string]$To, [string]$How = 'ask', [switch]$NoCut, [string]$Script = $tool.FullName) {
     $list = Join-Path $work ('list-' + [guid]::NewGuid().ToString('N') + '.txt'); $res = "$list.json"
     [IO.File]::WriteAllLines($list, $Sources)
-    $a = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$($tool.FullName)`" -Dest `"$To`" -ListFile `"$list`" -OnConflict $How -ResultFile `"$res`"" + $(if (-not $NoCut) { ' -Cut' } else { '' })
+    $a = "-NoProfile -ExecutionPolicy Bypass -STA -File `"$Script`" -Dest `"$To`" -ListFile `"$list`" -OnConflict $How -ResultFile `"$res`"" + $(if (-not $NoCut) { ' -Cut' } else { '' })
     $p = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $a -WindowStyle Hidden -PassThru
     if (-not $p.WaitForExit(120000)) { $p.Kill(); throw 'The window did not finish in 2 minutes' }
     if (-not (Test-Path -LiteralPath $res)) { throw 'The window wrote no result' }
@@ -169,6 +169,54 @@ try {
         if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "The window that was $n early did not end" }
         Assert "window, $n before the paste starts: the window was up first, and nothing is moved" ([IO.File]::ReadAllText("$work\$n.seen") -eq 'scan' -and [IO.File]::Exists("$work\w7\$n\Set\a.txt") -and (Get-Files "$work\w7\dst-$n").Count -eq 0)
     }
+
+    # Several folders: each one is moved by itself. The folders exist at the destination already, so nothing can just be renamed.
+    function New-Set([string]$Name) { foreach ($x in 'A','B','C') { New-File "$work\$Name\src\$x\1.txt" "$x-one" $base; New-File "$work\$Name\src\$x\sub\2.txt" "$x-two" $base; [void][IO.Directory]::CreateDirectory("$work\$Name\dst\$x") }; New-File "$work\$Name\src\loose.txt" 'LLLL' $base; New-File "$work\$Name\dst\loose.txt" 'LLLL' $base; foreach ($x in 'A','B','C','loose.txt') { "$work\$Name\src\$x" } }
+    $from = New-Set 's1'; $r = Invoke-Window $from "$work\s1\dst"
+    Assert 'folders one by one: all moved, one message, no list' ($r.outcome -eq 'ok' -and $r.removed -eq 7 -and @($r.jobs).Count -eq 4 -and -not $r.details -and (Get-Files "$work\s1\dst").Count -eq 7 -and @(Get-ChildItem "$work\s1\src").Count -eq 0) "$($r.outcome) | $($r.removed) | $($r.note) | $($r.details)"
+
+    $from = New-Set 's2'; $lock = [IO.File]::Open("$work\s2\src\B\1.txt", 'Open', 'ReadWrite', 'None')
+    try { $r = Invoke-Window $from "$work\s2\dst" } finally { $lock.Dispose() }
+    Assert 'one folder has a problem: that one keeps all its originals' ($r.outcome -eq 'problems' -and (Get-Files "$work\s2\src\B").Count -eq 2) "$($r.outcome) | $($r.note)"
+    Assert 'one folder has a problem: the others are moved' (-not (Test-Path "$work\s2\src\A") -and -not (Test-Path "$work\s2\src\C") -and -not (Test-Path "$work\s2\src\loose.txt") -and (Get-Files "$work\s2\dst\A").Count -eq 2 -and (Get-Files "$work\s2\dst\C").Count -eq 2)
+    Assert 'one folder has a problem: the window says which' ($r.note -like '*3 of 4 item(s) were moved*' -and $r.details -match '(?s)^Moved:\s+A\s+C\s+loose\.txt\s+Not moved[^\n]*\n\s+B\s') "$($r.note) | $($r.details)"
+
+    # Cancel at a given moment, as a click would do it.
+    function New-Early([string]$Name, [string]$Line, [string]$Do) { if (-not $text.Contains($Line)) { throw "The script no longer has the line: $Line" }; [IO.File]::WriteAllText("$work\$Name.ps1", $text.Replace($Line, "$Line`n$Do")); "$work\$Name.ps1" }
+    $from = New-Set 's3'; $r = Invoke-Window $from "$work\s3\dst" -Script (New-Early 's3' '    $S.JobNo++; $S.Tail = ''''' '    if ($S.StepNo -eq 1) { Stop-Copy }')
+    Assert 'cancelled in the second folder: the first is moved' ($r.outcome -eq 'stopped' -and -not (Test-Path "$work\s3\src\A") -and (Get-Files "$work\s3\dst\A").Count -eq 2) "$($r.outcome) | $($r.note)"
+    Assert 'cancelled in the second folder: the others keep every original' ((Get-Files "$work\s3\src\B").Count -eq 2 -and (Get-Files "$work\s3\src\C").Count -eq 2 -and (Test-Path "$work\s3\src\loose.txt") -and (Get-Files "$work\s3\dst\C").Count -eq 0)
+    Assert 'cancelled in the second folder: the window says which' ($r.note -like '*1 of 4 item(s) were moved*' -and $r.details -match '(?s)^Moved:\s+A\s+Not moved[^\n]*\n\s+B\s+C\s+loose\.txt\s*$') "$($r.note) | $($r.details)"
+    $r = Invoke-Window @($from | Select-Object -Skip 1) "$work\s3\dst" 'overwrite'
+    Assert 'cancelled, then the rest pasted again: everything is moved' ($r.outcome -eq 'ok' -and @(Get-ChildItem "$work\s3\src").Count -eq 0 -and (Get-Files "$work\s3\dst").Count -eq 7) "$($r.outcome) | $($r.note)"
+
+    foreach ($at in 'check','clear') {
+        $from = New-Set "s4$at"; $what = if ($at -eq 'check') { 'Complete-Check' } else { 'Complete-Clear' }
+        $r = Invoke-Window $from "$work\s4$at\dst" -Script (New-Early "s4$at" "function $what {" "    if (`$S.StepNo -eq 1) { `$S.Phase = '$at'; Stop-Copy; return }")
+        $gone = if ($at -eq 'check') { 1 } else { 2 }
+        Assert "cancelled in the ${at} of the second folder: every file still exists, $gone moved" ($r.outcome -eq 'stopped' -and $r.note -like "*$gone of 4 item(s) were moved*" -and (Get-Files "$work\s4$at\dst\B").Count -eq 2 -and (Get-Files "$work\s4$at\src\C").Count -eq 2 -and (Test-Path "$work\s4$at\src\B") -eq ($at -eq 'check')) "$($r.note) | $($r.details)"
+    }
+
+    # Kept files are counted per folder: one kept in A must not hide one that is missing in B.
+    $from = New-Set 's5'; New-File "$work\s5\dst\A\1.txt" 'THEIRS' $base; $lock = [IO.File]::Open("$work\s5\src\B\1.txt", 'Open', 'ReadWrite', 'None')
+    try { $r = Invoke-Window $from "$work\s5\dst" 'skip' } finally { $lock.Dispose() }
+    Assert 'keep existing, a problem in another folder: the kept original and that folder stay, the rest is moved' ($r.outcome -eq 'problems' -and [IO.File]::ReadAllText("$work\s5\src\A\1.txt") -eq 'A-one' -and [IO.File]::ReadAllText("$work\s5\dst\A\1.txt") -eq 'THEIRS' -and (Get-Files "$work\s5\src\B").Count -eq 2 -and -not (Test-Path "$work\s5\src\C")) "$($r.outcome) | $($r.note) | $($r.details)"
+
+    # A folder and something inside it, as in search results: both have to be copied before anything goes.
+    $from = New-Set 's6'; [void][IO.Directory]::CreateDirectory("$work\s6\dst\sub"); $r = Invoke-Window @("$work\s6\src\A", "$work\s6\src\A\sub") "$work\s6\dst"
+    Assert 'a folder and one inside it: both arrive' ([IO.File]::Exists("$work\s6\dst\A\sub\2.txt") -and [IO.File]::Exists("$work\s6\dst\sub\2.txt")) "$($r.outcome) | $($r.note) | $($r.details)"
+
+    # What is left on the clipboard after a move that ended early. With a stand-in: the real clipboard belongs to the user.
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition 'using System.Windows.Forms; public static class FakeClip { public static IDataObject Now; public static IDataObject GetDataObject() { return Now; } public static void SetDataObject(object d, bool k) { Now = (IDataObject)d; } public static void Clear() { Now = null; } }'
+    $m = [regex]::Match($text, '(?s)function Clear-CutClipboard \{.*?\n\}\r?\nfunction Update-CutClipboard \{.*?\n\}'); if (-not $m.Success) { throw 'The clipboard functions were not found' }
+    . ([scriptblock]::Create($m.Value.Replace('[Windows.Forms.Clipboard]', '[FakeClip]')))
+    $here = "$work\s6\src\B", "$work\s6\src\C"
+    $S = @{ ClipFirst='X:\gone'; All=@([pscustomobject]@{ State='moved'; Source='X:\gone' }) + @($here | ForEach-Object { [pscustomobject]@{ State=''; Source=$_ } }) }
+    $d = New-Object Windows.Forms.DataObject; $d.SetData('FileDrop', [string[]](@('X:\gone') + $here)); [FakeClip]::Now = $d; Update-CutClipboard
+    Assert 'clipboard: only what is left, and still cut' ((@([FakeClip]::Now.GetData('FileDrop')) -join '|') -eq ($here -join '|') -and [FakeClip]::Now.GetData('Preferred DropEffect').ReadByte() -eq 2)
+    $d = New-Object Windows.Forms.DataObject; $d.SetData('FileDrop', [string[]]'X:\other'); [FakeClip]::Now = $d; $S.ClipFirst = 'X:\gone'; Update-CutClipboard
+    Assert 'clipboard: something copied in the meantime is left alone' ("$(@([FakeClip]::Now.GetData('FileDrop')))" -eq 'X:\other')
 
     if ($far) {
         # Another drive: copied by robocopy, checked, then removed.

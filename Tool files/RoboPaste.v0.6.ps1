@@ -10,8 +10,8 @@ RULES
   - Robocopy only ever copies. Never /MIR, /PURGE, /MOV or /MOVE. This script deletes in two cases only:
     1. After Cancel, the unfinished files this same copy had just created (they already show their full size,
        so they would look complete).
-    2. After Cut (Ctrl+X): the originals, and only once the copy has finished without a problem and the check
-       afterwards found every file. Each original is compared with its copy once more right before it goes, and
+    2. After Cut (Ctrl+X): the originals, one cut folder at a time, and only once the copy of that folder has finished
+       without a problem and the check afterwards found every file in it. Each original is compared with its copy once more right before it goes, and
        stays when the two differ or when both paths turn out to lead to the same folder.
   - A file that already exists and differs is never overwritten without asking first.
   - Looks: our standard design tokens and styles. Colours only through
@@ -103,18 +103,21 @@ namespace RoboPaste {
     public bool Remove;
     public long Removed, Stayed;                                      // Stayed: should have gone, but could not be removed
     public readonly List<string> NotRemoved = new List<string>();
+    public long[] ItemDiff, ItemNewer;                                // DiffFiles and NewerFiles of each item by itself
     string probeS, probeD; bool probeOk;
     string[] src, dst; bool[] isDir;
 
     public void Start(string[] s, string[] d, bool[] dir) {
-      src = s; dst = d; isDir = dir;
+      src = s; dst = d; isDir = dir; ItemDiff = new long[s.Length]; ItemNewer = new long[s.Length];
       Thread t = new Thread(Run); t.IsBackground = true; t.Start();
     }
     void Run() {
       try {
         for (int i = 0; i < src.Length && !Cancel; i++) {
+          long diff = DiffFiles, newer = NewerFiles;
           if (isDir[i]) Walk(src[i], dst[i], true, src[i].TrimEnd('\\').Length == 2, false);
           else One(src[i], dst[i]);
+          ItemDiff[i] = DiffFiles - diff; ItemNewer[i] = NewerFiles - newer;
         }
       } catch (Exception e) { Fatal = e.Message; }
       Done = true;
@@ -424,7 +427,7 @@ function Get-Plan([string[]]$Sources, [string]$Destination) {
         if ($dir -and [IO.File]::Exists($target)) { $plan.Error = "The destination already has a FILE called `"$leaf`", so the folder cannot be copied there."; return $plan }
         if (-not $dir -and [IO.Directory]::Exists($target)) { $plan.Error = "The destination already has a FOLDER called `"$leaf`", so the file cannot be copied there."; return $plan }
         $seen[$leaf.ToLowerInvariant()] = 1
-        [void]$items.Add([pscustomobject]@{ Source=$s; Target=$target; IsDir=$dir; Root=$root; Leaf=$leaf })
+        [void]$items.Add([pscustomobject]@{ Source=$s; Target=$target; IsDir=$dir; Root=$root; Leaf=$leaf; Keep=0L; State='' })
     }
     if ($items.Count -eq 0) { $plan.Error = 'Nothing to copy. Select files or folders in Explorer, press Ctrl+C, then try again.' }
     $plan.Items = $items.ToArray()
@@ -468,6 +471,22 @@ function Get-Jobs($Plan, [string]$Mode, [bool]$Unbuffered, [int]$Count = $Thread
         }
         "$head$names $sw"
     }
+}
+
+function Get-Steps($Plan, [bool]$Cut) {
+    # What is copied, checked and (after Cut) removed together. A copy is one step. A move takes every folder by itself, so
+    # that a finished one is really moved when the rest is cancelled; the loose files are the last step.
+    $sets = New-Object Collections.ArrayList
+    $dirs = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($i in $Plan.Items) { if ($i.IsDir) { [void]$dirs.Add($i.Source) } }
+    # Search results can hold a folder and something inside it. Removing the one would take the other away before it is copied.
+    $nested = $false
+    foreach ($i in $Plan.Items) { $up = [IO.Path]::GetDirectoryName($i.Source); while ($up -and -not $nested) { $nested = $dirs.Contains($up); $up = [IO.Path]::GetDirectoryName($up) } }
+    if (-not $Cut -or $nested) { [void]$sets.Add($Plan.Items) } else {
+        foreach ($i in $Plan.Items) { if ($i.IsDir) { [void]$sets.Add(@($i)) } }
+        $loose = @($Plan.Items | Where-Object { -not $_.IsDir }); if ($loose.Count) { [void]$sets.Add($loose) }
+    }
+    foreach ($s in $sets) { @{ Plan=@{ Items=@($s); Dest=$Plan.Dest }; End=0; Exit=0 } }
 }
 
 function New-Scan($Plan, $Before, [bool]$Dst = $false, [bool]$Remove = $false) {
@@ -1135,7 +1154,8 @@ if ($Theme -eq 'System') { try { $dark = (Get-ItemProperty 'HKCU:\Software\Micro
 if ($dark) { $d = $win.Resources['Theme.Dark']; foreach ($k in @($d.Keys)) { $win.Resources[$k] = $d[$k] } }
 $S = @{ Phase='setup'; Sources=@(); Dest=''; Plan=$null; Scan=$null; Jobs=@(); JobNo=0; Proc=$null; Log=$null; LogPath=''; Tail=''; Base=0L; Cur=0L
         Total=0L; Mode='overwrite'; Errors=[ordered]@{}; Seen=0L; Clock=$null; Rate=New-Object Collections.Queue; KeepDiff=0L; WasCut=$false; Stopped=$false; Exit=0; Outcome=''
-        Name=''; Fresh=$null; Count=0; CloseAfter=$false; Sides=@(); Dst=$false; Renamed=0; Removed=0L; DoneMsg=''; ClipFirst=''; ClipBusy=$false }
+        Name=''; Fresh=$null; Count=0; CloseAfter=$false; Sides=@(); Dst=$false; Renamed=0; Removed=0L; ClipFirst=''; ClipBusy=$false
+        All=@(); Steps=@(); StepNo=0; Failed=0; Bad=0L; Shut=0; Links=0L; Kept=0L; Stayed=0L; Fatal=''; List=@(); NotGone=@(); MoveHead='' }
 function Get-Verb { if ($S.WasCut) { 'Move' } else { 'Copy' } }
 
 function Show-Part([string]$Name, [bool]$On) { $ui[$Name].Visibility = if ($On) { 'Visible' } else { 'Collapsed' } }
@@ -1149,8 +1169,9 @@ function Set-Phase([string]$Phase) {
     $ui.BtnClose.Content = if ($busy -or $Phase -eq 'ask') { 'Cancel' } else { 'Close' }
     $ui.BtnPause.Content = if ($Phase -eq 'paused') { 'Resume' } else { 'Pause' }
     $ui.BtnClose.IsEnabled = $Phase -ne 'tidy'
-    $ui.Bar.IsIndeterminate = $Phase -in 'scan','check','tidy','clear'
-    $ui.Task.ProgressState = switch ($Phase) { 'copy' {'Normal'} 'paused' {'Paused'} 'ask' {'Paused'} 'scan' {'Indeterminate'} 'check' {'Indeterminate'} 'clear' {'Indeterminate'} default {'None'} }
+    $between = $Phase -in 'check','clear' -and $S.StepNo -lt $S.Steps.Count - 1      # a move with more to copy: keep the percentage
+    $ui.Bar.IsIndeterminate = $Phase -in 'scan','check','tidy','clear' -and -not $between
+    $ui.Task.ProgressState = if ($between) { 'Normal' } else { switch ($Phase) { 'copy' {'Normal'} 'paused' {'Paused'} 'ask' {'Paused'} 'scan' {'Indeterminate'} 'check' {'Indeterminate'} 'clear' {'Indeterminate'} default {'None'} } }
     if ($setup) {
         # One main (blue) button at a time: the menu until it is added and up to date, then Copy.
         $added = Test-Menu; $old = $added -and -not (Test-MenuCurrent); $ready = $added -and -not $old
@@ -1249,7 +1270,7 @@ function Show-Paths {
     $ui.From.ToolTip = (@($S.Sources) | Select-Object -First 30) -join "`n"; $ui.To.ToolTip = $S.Dest
     $ui.BtnStart.IsEnabled = $n -gt 0 -and [bool]$S.Dest
     $ui.BtnStart.Content = Get-Verb
-    if ($S.Phase -eq 'setup') { Set-Note $(if ($S.WasCut) { 'These were cut (Ctrl+X), so they will be moved: the originals are removed once every file has arrived and been checked.' } else { '' }) }
+    if ($S.Phase -eq 'setup') { Set-Note $(if ($S.WasCut) { 'These were cut (Ctrl+X), so they will be moved: each folder is removed from the old place once all of it has arrived and been checked.' } else { '' }) }
 }
 function Get-Clip($data) {
     # Another program can hold the clipboard for a moment. That must not look like an empty one, so try for some seconds.
@@ -1278,11 +1299,42 @@ function Clear-CutClipboard {
     } catch { }
     $S.ClipFirst = ''
 }
+function Update-CutClipboard {
+    # A move that ended early: the clipboard names items that are gone, so pasting again would be refused. Leave what still has to move.
+    if (-not $S.ClipFirst) { return }
+    $rest = [string[]]@($S.All | Where-Object { $_.State -ne 'moved' -and ([IO.Directory]::Exists($_.Source) -or [IO.File]::Exists($_.Source)) } | ForEach-Object Source)
+    if (-not $rest.Count) { Clear-CutClipboard; return }
+    try {
+        $d = [Windows.Forms.Clipboard]::GetDataObject()
+        if ($d -and $d.GetDataPresent('FileDrop') -and "$(@($d.GetData('FileDrop'))[0])" -eq $S.ClipFirst) {
+            $n = New-Object Windows.Forms.DataObject; $n.SetData('FileDrop', $rest)
+            $n.SetData('Preferred DropEffect', (New-Object IO.MemoryStream (, [BitConverter]::GetBytes(2))))     # 2 = cut
+            [Windows.Forms.Clipboard]::SetDataObject($n, $true)
+        }
+    } catch { }
+    $S.ClipFirst = ''
+}
+function Get-MoveCount { @($S.All | Where-Object { $_.State -eq 'moved' }).Count }
+function Get-MoveNote {
+    # One sentence for a move that ended early. Which ones is in the details, see Get-MoveList.
+    if (-not $S.WasCut) { return '' }
+    $n = Get-MoveCount
+    if ($n) { " $n of $($S.All.Count) item(s) were moved completely, see the list below. The rest can be pasted again." }
+    elseif (@($S.All | Where-Object { $_.State -eq 'part' }).Count) { '' } else { ' The originals were not removed.' }
+}
+function Get-MoveList {
+    if (-not $S.WasCut -or -not @($S.All | Where-Object { $_.State -in 'moved','part' }).Count) { return '' }
+    $parts = foreach ($x in @(@('Moved:', @('moved')), @('At the destination, but some originals are still in the old place:', @('part')), @('Not moved, the originals are still in the old place:', @('')))) {
+        $names = @($S.All | Where-Object { $_.State -in $x[1] } | ForEach-Object { '    ' + $_.Leaf })
+        if ($names.Count) { (@($x[0]) + @($names | Select-Object -First 200) + $(if ($names.Count -gt 200) { "    ...and $($names.Count - 200) more" })) -join "`n" }
+    }
+    @($parts) -join "`n`n"
+}
 function Move-Whole($Plan) {
     # Cut and paste on one drive: Windows only renames, so nothing has to be copied. Only for items whose name is
     # still free at the destination; what is left over is copied, checked and then removed like any other move.
     $rest = New-Object Collections.ArrayList
-    foreach ($i in $Plan.Items) { if ([RoboPaste.Native]::Rename($i.Source, $i.Target)) { $S.Renamed++ } else { [void]$rest.Add($i) } }
+    foreach ($i in $Plan.Items) { if ([RoboPaste.Native]::Rename($i.Source, $i.Target)) { $S.Renamed++; $i.State = 'moved' } else { [void]$rest.Add($i) } }
     $Plan.Items = $rest.ToArray()
 }
 
@@ -1293,8 +1345,9 @@ function Start-Work {
     # A whole drive cannot be cut in Explorer, and emptying one is never what a paste should do.
     if ($S.WasCut -and @($S.Plan.Items | Where-Object Root).Count) { $S.WasCut = $false }
     $S.Dest = $S.Plan.Dest; $S.Errors.Clear(); $S.Stopped=$false; $S.Exit=0; $S.Renamed=0; $S.Removed=0L
+    $S.All = @($S.Plan.Items); $S.Steps=@(); $S.StepNo=0; $S.Failed=0; $S.Bad=0L; $S.Shut=0; $S.Links=0L; $S.Kept=0L; $S.Stayed=0L; $S.Fatal=''; $S.List=@(); $S.NotGone=@()
     Show-Paths; Set-Details ''
-    Set-Note $(if ($S.WasCut) { 'You used Cut: the originals are removed once every file has arrived and been checked.' } else { '' })
+    Set-Note $(if ($S.WasCut) { 'You used Cut: each folder is removed from the old place once all of it has arrived and been checked.' } else { '' })
     if ($S.WasCut) {
         Move-Whole $S.Plan
         if ($S.Plan.Items.Count -eq 0) { Clear-CutClipboard; Stop-Work 'ok' "$($S.Renamed) item(s) moved. Same drive, so nothing had to be copied."; return }
@@ -1320,6 +1373,7 @@ function Complete-Scan {
     Start-Copy $(if ($OnConflict -eq 'ask') { 'overwrite' } else { $OnConflict })
 }
 function Start-Copy([string]$Mode) {
+    $made = 0
     $c = $S.Scan; $S.Mode = $Mode; $S.Fresh = $c.Fresh
     $extra = switch ($Mode) { 'overwrite' { $c.DiffBytes } 'newer' { $c.NewerBytes } default { 0 } }
     $S.Total = $c.NewBytes + $extra
@@ -1330,19 +1384,24 @@ function Start-Copy([string]$Mode) {
     $need = $c.NewBytes + $(switch ($Mode) { 'overwrite' { $c.DiffGrow } 'newer' { $c.NewerGrow } default { 0 } })
     if ($free -ge 0 -and $need -gt $free) { Stop-Work 'failed' ("Not enough room at the destination: {0} needed, {1} free. Nothing was copied." -f (Get-Size $need),(Get-Size $free)); return }
     $how = Select-Threads $S.Sides; $ui.Hint.Text = $how.Why
-    $S.Jobs = @(Get-Jobs $S.Plan $Mode ($count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage) $how.Count $how.Network $S.Dst)
+    for ($n = 0; $n -lt $S.Plan.Items.Count; $n++) { $S.Plan.Items[$n].Keep = $(switch ($Mode) { 'overwrite' { 0L } 'newer' { $c.ItemDiff[$n] - $c.ItemNewer[$n] } default { $c.ItemDiff[$n] } }) }
+    $S.Steps = @(Get-Steps $S.Plan $S.WasCut); $S.StepNo = 0
+    $S.Jobs = @(foreach ($step in $S.Steps) {
+        $jobs = @(Get-Jobs $step.Plan $Mode ($count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage) $how.Count $how.Network $S.Dst)
+        $made += $jobs.Count; $step.End = $made; $jobs
+    })
     $S.JobNo = 0; $S.Base = 0L; $S.Cur = 0L; $S.Rate.Clear(); $S.Clock = [Diagnostics.Stopwatch]::StartNew()
     $S.LogPath = Join-Path ([IO.Path]::GetTempPath()) ("RoboPaste-" + [guid]::NewGuid().ToString('N') + '.log')
     $S.Count = $count; $S.Name = ''
-    $ui.Head.Text = "$(if ($S.WasCut) { 'Moving' } else { 'Copying' }) $('{0:N0}' -f $count) file(s), $(Get-Size $S.Total)"
+    $ui.Head.Text = $S.MoveHead = "$(if ($S.WasCut) { 'Moving' } else { 'Copying' }) $('{0:N0}' -f $count) file(s), $(Get-Size $S.Total)"
     [RoboPaste.Native]::KeepAwake($true)
     Set-Phase 'copy'; Start-NextJob
 }
 function Start-NextJob {
-    if ($S.JobNo -ge $S.Jobs.Count) { Start-Check; return }
+    if ($S.JobNo -ge $S.Steps[$S.StepNo].End) { Start-Check; return }
     $i = New-Object Diagnostics.ProcessStartInfo (Join-Path $env:SystemRoot 'System32\robocopy.exe'), ($S.Jobs[$S.JobNo] + ' /UNILOG:"' + $S.LogPath + '"')
     $i.UseShellExecute = $false; $i.CreateNoWindow = $true
-    try { $S.Proc = [Diagnostics.Process]::Start($i); [void]$S.Proc.Handle } catch { Stop-Work 'failed' "Robocopy did not start: $($_.Exception.Message)"; return }
+    try { $S.Proc = [Diagnostics.Process]::Start($i); [void]$S.Proc.Handle } catch { Stop-Work 'failed' "Robocopy did not start: $($_.Exception.Message)$(Get-MoveNote)"; return }
     [void][RoboPaste.Native]::KillWithMe($S.Proc.Handle)     # never leave robocopy running on its own when this window dies
     $S.JobNo++; $S.Tail = ''
 }
@@ -1379,70 +1438,92 @@ function Update-Copy {
     $ui.Right.Text = "$(Get-Size $done) of $(Get-Size $S.Total)$eta"
     $ui.Now.Text = $S.Name; $win.Title = '{0:N0}% - RoboPaste' -f [Math]::Floor($pct)
     if ($S.Proc.HasExited) {
-        $code = $S.Proc.ExitCode; if ($code -gt $S.Exit) { $S.Exit = $code }
+        $code = $S.Proc.ExitCode; if ($code -gt $S.Exit) { $S.Exit = $code }; if ($code -gt $S.Steps[$S.StepNo].Exit) { $S.Steps[$S.StepNo].Exit = $code }
         Read-Log; Close-Log; $S.Base += $S.Cur; $S.Cur = 0L; $S.Proc.Dispose(); $S.Proc = $null
         Start-NextJob
     }
 }
+function Test-Quick {
+    # Most folders are looked through at once. Waiting that moment here saves a move of many small folders a tick for each.
+    for ($n = 0; $n -lt 10 -and -not $S.Scan.Done; $n++) { Start-Sleep -Milliseconds 5 }
+    $S.Scan.Done
+}
+function Get-StepName { $i = $S.Steps[$S.StepNo].Plan.Items; if ($S.Steps.Count -gt 1 -and $i.Count -eq 1) { "`"$($i[0].Leaf)`"" } else { '' } }
 function Start-Check {
-    $S.Clock.Stop(); [RoboPaste.Native]::KeepAwake($false)
-    Clear-RootAttributes $S.Plan
-    $ui.Head.Text = 'Checking that everything arrived...'; $ui.Now.Text = ''
-    $S.Scan = New-Scan $S.Plan $S.Fresh $S.Dst; Set-Phase 'check'
+    $S.Clock.Stop(); $plan = $S.Steps[$S.StepNo].Plan
+    if ($S.StepNo -eq $S.Steps.Count - 1) { [RoboPaste.Native]::KeepAwake($false) }
+    Clear-RootAttributes $plan
+    $name = Get-StepName
+    $ui.Head.Text = if ($name) { "Checking that $name arrived..." } else { 'Checking that everything arrived...' }; $ui.Now.Text = ''
+    $S.Scan = New-Scan $plan $S.Fresh $S.Dst
+    if (Test-Quick) { Complete-Check } else { Set-Phase 'check' }
 }
 function Complete-Check {
-    $c = $S.Scan; $bad = $c.NewFiles + [Math]::Max(0, $c.DiffFiles - $S.KeepDiff)
-    $sec = [Math]::Max(0.1, $S.Clock.Elapsed.TotalSeconds)
-    $list = @()
-    foreach ($k in $S.Errors.Keys) { $list += "$k`n    $($S.Errors[$k])" }
-    foreach ($m in $c.Missing) { $list += "Not there: $m" }
-    if ($c.DiffFiles -gt $S.KeepDiff) { foreach ($m in $c.Differs) { $list += "Not the same: $m" } }
-    $shut = $c.Unreadable     # both sides: what is in DestUnreadable is in here too
-    foreach ($m in $shut) { $list += "Could not open: $m" }
-    if ($bad -eq 0 -and $shut.Count -eq 0 -and $S.Exit -lt 8 -and -not $c.Fatal) {
-        $speed = if ($S.Total -gt 1e7) { ", $([Math]::Round($S.Total/1e6/$sec)) MB/s" } else { '' }
-        $msg = if ($S.Count -eq 0) { 'Nothing needed copying: every file was already there.' } else { "$('{0:N0}' -f $S.Count) file(s), $(Get-Size $S.Total) in $([Math]::Round($sec,1)) s$speed. Every file is there with the right size and date." }
-        if ($S.KeepDiff -gt 0) { $msg += " $($S.KeepDiff) existing file(s) were left as they were." }
-        if ($c.Links -gt 0) { $msg += " $($c.Links) link(s) or junction(s) were skipped." }
-        if ($S.WasCut) { $S.DoneMsg = $msg; Start-Clear; return }
-        Stop-Work 'ok' $msg
-    } else {
-        $retry = ' Paste again to retry (choose Replace all if it asks).'
-        $msg = if ($c.Fatal) { "The copying ended, but the check afterwards did not finish, so some files may be missing: $($c.Fatal)$retry" }
-               elseif ($bad -gt 0 -and $shut.Count) { "$bad file(s) did not copy, and $($shut.Count) folder(s) or file(s) could not be opened, so anything inside them may be missing too. The rest is there.$retry" }
-               elseif ($bad -gt 0) { "$bad file(s) did not copy. The rest is there.$retry" }
-               elseif ($shut.Count) { "$($shut.Count) folder(s) or file(s) could not be opened, so anything inside them may be missing. The rest is there.$retry" }
-               else { "Robocopy reported a problem (code $($S.Exit)), but every file is there with the right size and date." + $(if ($S.KeepDiff -gt 0) { " $($S.KeepDiff) existing file(s) were left as they were." } else { '' }) }
-        if ($S.WasCut) { $msg += ' Because of that nothing was removed: the originals are all still in the old place.' }
-        Stop-Work 'problems' $msg ($list -join "`n")
-    }
+    $c = $S.Scan; $step = $S.Steps[$S.StepNo]
+    $keep = 0L; foreach ($i in $step.Plan.Items) { $keep += $i.Keep }
+    $bad = $c.NewFiles + [Math]::Max(0, $c.DiffFiles - $keep)
+    foreach ($m in $c.Missing) { $S.List += "Not there: $m" }
+    if ($c.DiffFiles -gt $keep) { foreach ($m in $c.Differs) { $S.List += "Not the same: $m" } }
+    foreach ($m in $c.Unreadable) { $S.List += "Could not open: $m" }     # both sides: what is in DestUnreadable is in here too
+    $S.Bad += $bad; $S.Shut += $c.Unreadable.Count; $S.Links += $c.Links; if ($c.Fatal) { $S.Fatal = $c.Fatal }
+    if ($bad -eq 0 -and $c.Unreadable.Count -eq 0 -and $step.Exit -lt 8 -and -not $c.Fatal) { if ($S.WasCut) { Start-Clear; return } } else { $S.Failed++ }
+    Start-NextStep
 }
 function Start-Clear {
-    # A move. The copy ran without a problem and the check found every file, so the originals can go.
-    $ui.Head.Text = 'Removing the originals...'; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
-    $S.Scan = New-Scan $S.Plan $null $S.Dst $true; Set-Phase 'clear'
+    # A move. This step was copied without a problem and the check found every file in it, so its originals can go.
+    $plan = $S.Steps[$S.StepNo].Plan; $name = Get-StepName
+    $ui.Head.Text = if ($name) { "Removing $name from the old place..." } else { 'Removing the originals...' }; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
+    foreach ($i in $plan.Items) { $i.State = 'part' }      # until it is known that all of it is gone
+    $S.Scan = New-Scan $plan $null $S.Dst $true
+    if (Test-Quick) { Complete-Clear } else { Set-Phase 'clear' }
 }
 function Complete-Clear {
-    $c = $S.Scan; $S.Removed = $c.Removed
-    $kept = $c.NewFiles + $c.DiffFiles      # no equal file at the destination (any more): never touched
-    $msg = $S.DoneMsg
-    if ($S.Renamed) { $msg = "$($S.Renamed) item(s) moved directly. " + $msg }
-    $list = @($c.NotRemoved | ForEach-Object { "Still in the old place: $_" }) + @($c.Unreadable | ForEach-Object { "Could not open: $_" })
-    if ($c.Stayed -eq 0 -and $c.NotRemoved.Count -eq 0 -and $c.Unreadable.Count -eq 0 -and -not $c.Fatal) {
-        $msg += if ($kept -eq 0 -and $c.Links -eq 0) { ' The originals were removed.' } else { " $('{0:N0}' -f $c.Removed) original(s) were removed." }
-        if ($kept -gt 0) { $msg += " $kept stay in the old place, because the file at the destination is a different one." }
-        if ($c.Links -gt 0) { $msg += ' The skipped links stay in the old place too.' }
-        Clear-CutClipboard; Stop-Work 'ok' $msg
-    } else {
-        $n = [Math]::Max($c.Stayed, 1)
-        Clear-CutClipboard
-        Stop-Work 'problems' "$msg $('{0:N0}' -f $c.Removed) original(s) were removed, but at least $n item(s) could not be removed and are still in the old place. Nothing is lost: they are at the destination as well." ($list -join "`n")
+    $c = $S.Scan; $S.Removed += $c.Removed; $S.Stayed += $c.Stayed
+    $S.Kept += $c.NewFiles + $c.DiffFiles      # no equal file at the destination (any more): never touched
+    $S.NotGone += @($c.NotRemoved | ForEach-Object { "Still in the old place: $_" }) + @($c.Unreadable | ForEach-Object { "Could not open: $_" })
+    if ($c.Fatal) { $S.NotGone += "Removing stopped: $($c.Fatal)" }
+    if ($c.Stayed -eq 0 -and $c.NotRemoved.Count -eq 0 -and $c.Unreadable.Count -eq 0 -and -not $c.Fatal) { foreach ($i in $S.Steps[$S.StepNo].Plan.Items) { $i.State = 'moved' } }
+    Start-NextStep
+}
+function Start-NextStep {
+    $S.StepNo++
+    if ($S.StepNo -ge $S.Steps.Count) { Complete-Work; return }
+    Set-Note "You used Cut: $(Get-MoveCount) of $($S.All.Count) item(s) moved so far. Each folder is removed from the old place once all of it has arrived and been checked."
+    $ui.Head.Text = $S.MoveHead; $S.Clock.Start(); Set-Phase 'copy'; Start-NextJob
+}
+function Complete-Work {
+    $sec = [Math]::Max(0.1, $S.Clock.Elapsed.TotalSeconds)
+    $keep = if ($S.KeepDiff -gt 0) { " $($S.KeepDiff) existing file(s) were left as they were." } else { '' }
+    if ($S.Failed) {
+        $list = @(foreach ($k in $S.Errors.Keys) { "$k`n    $($S.Errors[$k])" }) + $S.List + $S.NotGone
+        $retry = ' Paste again to retry (choose Replace all if it asks).'
+        $msg = if ($S.Fatal) { "The copying ended, but the check afterwards did not finish, so some files may be missing: $($S.Fatal)$retry" }
+               elseif ($S.Bad -gt 0 -and $S.Shut) { "$($S.Bad) file(s) did not copy, and $($S.Shut) folder(s) or file(s) could not be opened, so anything inside them may be missing too. The rest is there.$retry" }
+               elseif ($S.Bad -gt 0) { "$($S.Bad) file(s) did not copy. The rest is there.$retry" }
+               elseif ($S.Shut) { "$($S.Shut) folder(s) or file(s) could not be opened, so anything inside them may be missing. The rest is there.$retry" }
+               else { "Robocopy reported a problem (code $($S.Exit)), but every file is there with the right size and date.$keep" }
+        if ($S.WasCut) { $msg += if (@($S.All | Where-Object State).Count) { Get-MoveNote } else { ' Because of that nothing was removed: the originals are all still in the old place.' } }
+        Stop-Work 'problems' $msg ($list -join "`n"); return
     }
+    $speed = if ($S.Total -gt 1e7) { ", $([Math]::Round($S.Total/1e6/$sec)) MB/s" } else { '' }
+    $msg = if ($S.Count -eq 0) { 'Nothing needed copying: every file was already there.' } else { "$('{0:N0}' -f $S.Count) file(s), $(Get-Size $S.Total) in $([Math]::Round($sec,1)) s$speed. Every file is there with the right size and date." }
+    $msg += $keep
+    if ($S.Links -gt 0) { $msg += " $($S.Links) link(s) or junction(s) were skipped." }
+    if (-not $S.WasCut) { Stop-Work 'ok' $msg; return }
+    if ($S.Renamed) { $msg = "$($S.Renamed) item(s) moved directly. " + $msg }
+    if ($S.NotGone.Count) {
+        Stop-Work 'problems' "$msg $('{0:N0}' -f $S.Removed) original(s) were removed, but at least $([Math]::Max($S.Stayed, 1)) item(s) could not be removed and are still in the old place. Nothing is lost: they are at the destination as well." ($S.NotGone -join "`n"); return
+    }
+    $msg += if ($S.Kept -eq 0 -and $S.Links -eq 0) { ' The originals were removed.' } else { " $('{0:N0}' -f $S.Removed) original(s) were removed." }
+    if ($S.Kept -gt 0) { $msg += " $($S.Kept) stay in the old place, because the file at the destination is a different one." }
+    if ($S.Links -gt 0) { $msg += ' The skipped links stay in the old place too.' }
+    Clear-CutClipboard; Stop-Work 'ok' $msg
 }
 function Stop-Work([string]$Outcome, [string]$Message, [string]$Details = '') {
     Close-Log; [RoboPaste.Native]::KeepAwake($false)
     $S.Outcome = $Outcome; Set-Phase 'done'; $ui.Bar.Value = if ($Outcome -eq 'ok') { 100 } else { $ui.Bar.Value }
     $ui.Now.Text = ''; $ui.Left.Text=''; $ui.Right.Text=''
+    if ($Outcome -ne 'ok') { $moves = Get-MoveList; if ($moves) { $Details = (@($moves, $Details) | Where-Object { $_ }) -join "`n`n"; Update-CutClipboard } }
     $v = Get-Verb
     $ui.Head.Text = switch ($Outcome) { 'ok' {"$v finished"} 'problems' {'Finished, with problems'} 'stopped' {"$v cancelled"} default {"$v failed"} }
     $win.Title = $ui.Head.Text + ' - RoboPaste'
@@ -1458,10 +1539,19 @@ function Stop-Copy {
         $S.Proc.Dispose(); $S.Proc = $null
         $ui.Head.Text = 'Cancelling, removing unfinished files...'; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
         [RoboPaste.Native]::KeepAwake($false); Close-Log
-        $S.Scan = New-Scan $S.Plan $S.Fresh $S.Dst; Set-Phase 'tidy'
-    } elseif ($S.Phase -eq 'check') { Stop-Work 'stopped' ('The copying itself had finished; only the check afterwards was cancelled.' + $(if ($S.WasCut) { ' The originals were not removed.' } else { '' })) }
-    elseif ($S.Phase -eq 'clear') { $S.Removed = $S.Scan.Removed; Stop-Work 'stopped' "Every file is at the destination. Removing the originals was stopped part-way: $('{0:N0}' -f $S.Removed) were removed, the rest are still in the old place." }
-    else { Stop-Work 'stopped' ('Nothing was copied.' + $(if ($S.WasCut -and $S.Renamed) { " $($S.Renamed) item(s) had already been moved." } else { '' })) }
+        # Not the folders that are already moved: what is at the destination is all there is of them.
+        $S.Scan = New-Scan @{ Items=@($S.Plan.Items | Where-Object { -not $_.State }) } $S.Fresh $S.Dst; Set-Phase 'tidy'
+    } elseif ($S.Phase -eq 'check') {
+        $name = Get-StepName
+        Stop-Work 'stopped' ($(if ($name) { "Cancelled while $name was being checked. The copying of it had finished." } else { 'The copying itself had finished; only the check afterwards was cancelled.' }) + (Get-MoveNote))
+    } elseif ($S.Phase -eq 'clear') {
+        # It stops at the next file. Then see what is really gone: it can have been the last one.
+        $clock = [Diagnostics.Stopwatch]::StartNew(); while (-not $S.Scan.Done -and $clock.ElapsedMilliseconds -lt 2000) { Start-Sleep -Milliseconds 10 }
+        $S.Removed += $S.Scan.Removed; $name = Get-StepName
+        if ($S.Scan.Done) { foreach ($i in $S.Steps[$S.StepNo].Plan.Items) { if (-not [IO.Directory]::Exists($i.Source) -and -not [IO.File]::Exists($i.Source)) { $i.State = 'moved' } } }
+        Stop-Work 'stopped' ("$(if ($name) { "Every file of $name" } else { 'Every file' }) is at the destination. Removing the originals was stopped part-way: $('{0:N0}' -f $S.Removed) were removed, the rest are still in the old place." + (Get-MoveNote))
+    }
+    else { Stop-Work 'stopped' ('Nothing was copied.' + $(if ($S.Renamed) { Get-MoveNote })) }
 }
 
 function Complete-Tidy {
@@ -1469,10 +1559,11 @@ function Complete-Tidy {
     Clear-RootAttributes $S.Plan
     $left = @(); $gone = 0
     foreach ($f in $S.Scan.Unfinished) { if ([RoboPaste.Native]::DeleteFile($f)) { $gone++ } else { $left += "Unfinished, could not be removed: $f" } }
-    $msg = "$($S.Scan.SameFiles) file(s) are at the destination, complete."
+    $some = $S.WasCut -and (Get-MoveCount)
+    $msg = if ($some) { (Get-MoveNote).Trim() + $(if ($S.Scan.SameFiles) { " $($S.Scan.SameFiles) file(s) of the rest are at the destination already." }) } else { "$($S.Scan.SameFiles) file(s) are at the destination, complete." }
     if ($gone) { $msg += " $gone unfinished one(s) were removed." }
     if ($S.Mode -ne 'skip' -and $S.Scan.DiffFiles -gt $S.Scan.Unfinished.Count) { $msg += ' An existing file that was being replaced at that moment may be incomplete: paste again and choose "Replace all".' }
-    if ($S.WasCut) { $msg += ' The originals were not removed.' + $(if ($S.Renamed) { " $($S.Renamed) item(s) had already been moved." } else { '' }) }
+    if (-not $some) { $msg += Get-MoveNote }
     Stop-Work 'stopped' $msg ($left -join "`n")
     if ($S.CloseAfter) { $win.Close() }
 }
@@ -1504,7 +1595,7 @@ $ui.UpdateWeekly.Add_Checked($keep); $ui.UpdateWeekly.Add_Unchecked($keep)     #
 $win.Add_DragOver({ param($o,$e) $e.Effects = if ($S.Phase -eq 'setup' -and $e.Data.GetDataPresent('FileDrop')) { 'Copy' } else { 'None' }; $e.Handled = $true })
 $win.Add_Drop({ param($o,$e) if ($S.Phase -eq 'setup') { $S.Sources = @($e.Data.GetData('FileDrop')); $S.WasCut=$false; Show-Paths } })
 $win.Add_Closing({ param($o,$e)
-    if ($S.Phase -in 'copy','paused') {
+    if ($S.Phase -in 'copy','paused' -or ($S.Phase -in 'check','clear' -and $S.StepNo -lt $S.Steps.Count - 1)) {
         # The copy goes on while the question is open and can be over by the time it is answered.
         $yes = [Windows.MessageBox]::Show($win,'A copy is still running. Cancel it?','RoboPaste','YesNo','Question') -eq 'Yes'
         if ($yes -and $S.Phase -ne 'done') { $S.CloseAfter = $true; Stop-Copy }
@@ -1521,7 +1612,7 @@ $timer.Add_Tick({
             'copy'  { if ($S.Proc) { Update-Copy } }
             'check' { if ($S.Scan.Done) { Complete-Check } }
             'tidy'  { if ($S.Scan.Done) { Complete-Tidy } }
-            'clear' { $ui.Left.Text = '{0:N0} removed' -f $S.Scan.Removed; if ($S.Scan.Done) { Complete-Clear } }
+            'clear' { $ui.Left.Text = '{0:N0} removed' -f ($S.Removed + $S.Scan.Removed); if ($S.Scan.Done) { Complete-Clear } }
         }
     } catch { if ($S.Proc -and -not $S.Proc.HasExited) { try { $S.Proc.Kill() } catch { } }; $S.Proc = $null; Stop-Work 'failed' "Something went wrong in this window: $($_.Exception.Message)" $_.ScriptStackTrace }
     if ($U.Step) { try { Update-Update } catch { Stop-Update "The update did not work: $($_.Exception.Message)" } }
