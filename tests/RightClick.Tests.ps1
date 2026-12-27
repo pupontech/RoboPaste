@@ -21,6 +21,7 @@ function Assert([string]$Name, [bool]$Ok, [string]$Got = '') {
 
 $AppDir = "$work\appdir"
 $realKeys = @($MenuKeys)
+$RunKey = "Software\RoboPasteTest-$id-run"
 $MenuKeys = @($MenuKeys | ForEach-Object { $_ -replace 'RIT\.RoboPaste$', "RIT.RoboPasteTest-$id" })
 if (@($MenuKeys | Where-Object { $_ -notlike "*RIT.RoboPasteTest-$id" }).Count) { 'FAIL  test names were not set'; exit 1 }
 if (Get-Variable StartMenuDir -ErrorAction SilentlyContinue) { $StartMenuDir = "$work\startmenu"; [void][IO.Directory]::CreateDirectory($StartMenuDir) }

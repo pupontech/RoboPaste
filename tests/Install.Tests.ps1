@@ -14,6 +14,7 @@ $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $work = Join-Path ([IO.Path]::GetTempPath()) "RoboPasteInstall-$id"
 $user = [Microsoft.Win32.Registry]::CurrentUser
 $AppDir = "$work\appdir"; $StartMenuDir = "$work\programs"; $UninstallKey = "Software\RoboPasteTest-$id"
+$RunKey = "Software\RoboPasteTest-$id-run"
 $MenuKeys = @($MenuKeys | ForEach-Object { $_ -replace 'RIT\.RoboPaste$', "RIT.RoboPasteTest-$id" })
 if (@($MenuKeys | Where-Object { $_ -notlike "*RIT.RoboPasteTest-$id" }).Count) { 'FAIL  test names were not set'; exit 1 }
 $target = "$AppDir\RoboPaste.ps1"; $lnk = "$StartMenuDir\RoboPaste.lnk"

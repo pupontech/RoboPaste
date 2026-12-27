@@ -2,6 +2,8 @@
 RoboPaste - a TeraCopy-style copy window on top of Windows' own robocopy.
 
   Copy files in Explorer (Ctrl+C), right-click the destination folder, "Paste with Robocopy".
+  Can also offer itself on Ctrl+V (off until switched on): then a hidden helper (-Watch) runs from sign-in and asks
+  "RoboPaste or Windows copy?".
   Started with no arguments it opens the same window with pickers and the install and update buttons.
 
 RULES
@@ -14,6 +16,8 @@ RULES
        without a problem and the check afterwards found every file in it. Each original is compared with its copy once more right before it goes, and
        stays when the two differ or when both paths turn out to lead to the same folder.
   - A file that already exists and differs is never overwritten without asking first.
+  - The Ctrl+V helper has no keyboard hook. It holds the hotkey Ctrl+V only while File Explorer or the desktop is in
+    front and files are on the clipboard, so it never sees any other key. In doubt Windows does the paste.
   - Looks: our standard design tokens and styles. Colours only through
     Brush.* tokens, never a literal, so light and dark both work.
   - Pure ASCII, Windows PowerShell 5.1, one UI thread + one timer (scanning runs on a C# thread).
@@ -26,6 +30,7 @@ param(
     [switch]$Uninstall,
     [switch]$Ask,             # with -Uninstall: ask first, then say it is done (the "Installed apps" button)
     [ValidateSet('System','Light','Dark')][string]$Theme = 'System',   # System follows the Windows app setting
+    [switch]$Watch,           # the Ctrl+V helper: no window of its own until there is something to ask
     [switch]$LibOnly,         # tests: load the functions, open nothing
     [switch]$Cut,             # tests: treat the sources as cut (Ctrl+X), so this is a move
     [string]$ResultFile,      # tests: write the outcome as JSON and close
@@ -54,6 +59,7 @@ $MenuKeys = 'Software\Classes\Directory\Background\shell\RIT.RoboPaste',
             'Software\Classes\Directory\shell\RIT.RoboPaste',
             'Software\Classes\Drive\shell\RIT.RoboPaste'
 $StartMenuDir = [Environment]::GetFolderPath('Programs')
+$RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run'                        # the Ctrl+V helper, only while that is switched on
 $UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\RoboPaste'   # the entry in "Installed apps"
 
 if (-not ('RoboPaste.Scan' -as [type])) {
@@ -354,6 +360,133 @@ namespace RoboPaste {
       if (on) AttachThreadInput(me, other, false);
     }
   }
+  // The Ctrl+V helper. No keyboard hook: a hotkey, held only while it is wanted.
+  public static class Paste {
+    delegate void WinEvent(IntPtr hook, uint e, IntPtr w, int obj, int child, uint thread, uint time);
+    [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr m, WinEvent f, uint pid, uint tid, uint flags);
+    [DllImport("user32.dll")] static extern bool AddClipboardFormatListener(IntPtr w);
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr w, int id, uint mod, uint key);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr w, int id);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr w, uint m, IntPtr a, IntPtr b);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, System.Text.StringBuilder b, int n);
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr w);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr w);
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, IntPtr pid);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern bool IsClipboardFormatAvailable(uint f);
+    [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr w);
+    [DllImport("user32.dll")] static extern bool CloseClipboard();
+    [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint f);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterClipboardFormatW(string n);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr h);
+    [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr h);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern uint DragQueryFileW(IntPtr h, uint i, System.Text.StringBuilder b, uint n);
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int L, T, R, B; }
+    [StructLayout(LayoutKind.Sequential)] struct Pt { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct Mon { public int Size; public Rect All, Work; public uint Flags; }
+    [StructLayout(LayoutKind.Sequential)] struct Gui { public int Size, Flags; public IntPtr Active, Focus, Capture, Menu, Move, Caret; public Rect C; }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref Gui g);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr w, out Rect r);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Pt p);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Pt p, uint f);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfoW(IntPtr m, ref Mon i);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint f);
+    [StructLayout(LayoutKind.Sequential)] struct Mouse { public int X, Y; public uint Data, Flags, Time; public IntPtr Extra; }
+    [StructLayout(LayoutKind.Sequential)] struct Key { public ushort Vk, Scan; public uint Flags, Time; public IntPtr Extra; }
+    [StructLayout(LayoutKind.Explicit)] struct Both { [FieldOffset(0)] public Mouse M; [FieldOffset(0)] public Key K; }
+    [StructLayout(LayoutKind.Sequential)] struct Input { public uint Type; public Both U; }
+    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, Input[] i, int size);
+
+    public const int Look = 0x8001, Settings = 0x8002;                // messages to the helper: something changed; read the settings again
+    static WinEvent keep; static bool armed;                          // keep: Windows holds a pointer to it
+    public static void Listen(IntPtr me) {
+      AddClipboardFormatListener(me);
+      keep = delegate { PostMessageW(me, Look, IntPtr.Zero, IntPtr.Zero); };
+      SetWinEventHook(3, 3, IntPtr.Zero, keep, 0, 0, 0);              // another window came to the front
+    }
+    public static bool Arm(IntPtr me, bool want) {
+      if (want && !armed) armed = RegisterHotKey(me, 1, 0x4002, 0x56);   // Ctrl + V, once per press
+      else if (!want && armed) { UnregisterHotKey(me, 1); armed = false; }
+      return armed;
+    }
+    // The helper is found by the name of its window, which nobody sees. false: none is running.
+    public static bool Tell(string name, int message) {
+      IntPtr w = FindWindowExW(new IntPtr(-3), IntPtr.Zero, null, name);
+      return w != IntPtr.Zero && (message == 0 || PostMessageW(w, (uint)message, IntPtr.Zero, IntPtr.Zero));
+    }
+    static string Class(IntPtr w) { System.Text.StringBuilder b = new System.Text.StringBuilder(256); GetClassNameW(w, b, 256); return b.ToString(); }
+    public static bool IsDesktop(IntPtr w) { string c = Class(w); return c == "Progman" || c == "WorkerW"; }
+    public static bool IsExplorer(IntPtr w) { return w != IntPtr.Zero && (Class(w) == "CabinetWClass" || IsDesktop(w)); }
+    public static bool HasFiles() { return IsClipboardFormatAvailable(15); }
+    // The list of files that has the keyboard, or zero: in the address bar, the search box, the folder tree or while a name
+    // is being typed, Ctrl+V means something else.
+    public static IntPtr View(IntPtr top) {
+      Gui g = new Gui(); g.Size = Marshal.SizeOf(typeof(Gui));
+      if (!GetGUIThreadInfo(GetWindowThreadProcessId(top, IntPtr.Zero), ref g)) return IntPtr.Zero;
+      IntPtr w = g.Focus; string c = Class(w);
+      if (c != "DirectUIHWND" && c != "SysListView32" && c != "SHELLDLL_DefView") return IntPtr.Zero;
+      for (int i = 0; i < 8 && w != IntPtr.Zero; i++) { if (Class(w) == "SHELLDLL_DefView") return w; w = GetParent(w); }
+      return IntPtr.Zero;
+    }
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("6D5140C1-7436-11CE-8034-00AA006009FA")] interface IServices {
+      [PreserveSig] int QueryService(ref Guid service, ref Guid kind, [MarshalAs(UnmanagedType.Interface)] out object o);
+    }
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214E2-0000-0000-C000-000000000046")] interface IBrowser {
+      void GetWindow(out IntPtr w); void a(); void b(); void c(); void d(); void e(); void f(); void g(); void h(); void i(); void j(); void k();
+      [PreserveSig] int QueryActiveShellView([MarshalAs(UnmanagedType.Interface)] out object view);
+    }
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214E3-0000-0000-C000-000000000046")] interface IView { void GetWindow(out IntPtr w); }
+    // The list of files that belongs to one entry of Shell.Application.Windows(). Every tab is an entry, so this tells tabs apart.
+    public static IntPtr ViewOf(object window) {
+      try {
+        Guid top = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837"), kind = typeof(IBrowser).GUID; object b, v; IntPtr w;
+        if (((IServices)window).QueryService(ref top, ref kind, out b) != 0 || ((IBrowser)b).QueryActiveShellView(out v) != 0) return IntPtr.Zero;
+        ((IView)v).GetWindow(out w); return w;
+      } catch { return IntPtr.Zero; }
+    }
+    // What is on the clipboard; null when it cannot be read.
+    public static string[] Files(IntPtr me, out bool cut) {
+      cut = false; bool open = false;
+      for (int i = 0; i < 5 && !(open = OpenClipboard(me)); i++) Thread.Sleep(20);
+      if (!open) return null;
+      try {
+        IntPtr h = GetClipboardData(15); if (h == IntPtr.Zero) return null;
+        string[] all = new string[DragQueryFileW(h, 0xFFFFFFFF, null, 0)];
+        for (uint i = 0; i < all.Length; i++) { uint n = DragQueryFileW(h, i, null, 0) + 1; System.Text.StringBuilder b = new System.Text.StringBuilder((int)n); DragQueryFileW(h, i, b, n); all[i] = b.ToString(); }
+        IntPtr e = GetClipboardData(RegisterClipboardFormatW("Preferred DropEffect"));
+        if (e != IntPtr.Zero) { IntPtr p = GlobalLock(e); if (p != IntPtr.Zero) { cut = (Marshal.ReadByte(p) & 2) != 0; GlobalUnlock(e); } }
+        return all;
+      } finally { CloseClipboard(); }
+    }
+    static Input Press(ushort vk, ushort scan, bool up) { Input i = new Input(); i.Type = 1; i.U.K.Vk = vk; i.U.K.Scan = scan; i.U.K.Flags = up ? 2u : 0u; return i; }
+    // Gives the keystroke back to Windows, in that window and no other. The hotkey must be off, or it would come straight back here.
+    public static bool Send(IntPtr me, IntPtr to) {
+      Arm(me, false);
+      if (GetForegroundWindow() != to) SetForegroundWindow(to);
+      for (int i = 0; i < 100 && GetForegroundWindow() != to; i++) Thread.Sleep(10);
+      if (GetForegroundWindow() != to) return false;
+      bool held = (GetAsyncKeyState(0x11) & 0x8000) != 0; List<Input> k = new List<Input>();
+      k.Add(Press(0x56, 0x2F, true));                                 // its first press went to the hotkey
+      if (!held) k.Add(Press(0x11, 0x1D, false));
+      k.Add(Press(0x56, 0x2F, false)); k.Add(Press(0x56, 0x2F, true));
+      if (!held) k.Add(Press(0x11, 0x1D, true));
+      return SendInput((uint)k.Count, k.ToArray(), Marshal.SizeOf(typeof(Input))) == k.Count;
+    }
+    public static void MayTakeFront(int pid) { AllowSetForegroundWindow(pid); }
+    // In the middle of that window (for the desktop: of the screen with the mouse), and always completely on the screen.
+    public static void Center(IntPtr w, IntPtr over) {
+      Rect a, b; Pt p; Mon m = new Mon(); m.Size = Marshal.SizeOf(typeof(Mon)); bool desk = IsDesktop(over);
+      if (!GetWindowRect(w, out a) || !GetWindowRect(over, out b)) return;
+      if (desk) GetCursorPos(out p); else { p.X = (b.L + b.R) / 2; p.Y = (b.T + b.B) / 2; }
+      if (!GetMonitorInfoW(MonitorFromPoint(p, 2), ref m)) return;
+      if (desk) { p.X = (m.Work.L + m.Work.R) / 2; p.Y = (m.Work.T + m.Work.B) / 2; }
+      int wide = a.R - a.L, high = a.B - a.T;
+      SetWindowPos(w, IntPtr.Zero, Math.Max(m.Work.L, Math.Min(m.Work.R - wide, p.X - wide / 2)), Math.Max(m.Work.T, Math.Min(m.Work.B - high, p.Y - high / 2)), 0, 0, 0x15);
+    }
+  }
   public static class Dpi {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
   }
@@ -553,19 +686,67 @@ function Install-Menu {
                  NoModify=1; NoRepair=1; EstimatedSize=[int][Math]::Ceiling($size / 1KB) }
     foreach ($n in $values.Keys) { $key.SetValue($n, $values[$n]) }      # an int is stored as a DWORD
     $key.Close()
+    if ((Get-PasteSettings).On) { try { Set-PasteWatch $true } catch { } }     # after an update: the helper has to run the new version
 }
 function Show-Box([string]$Text, [string]$Buttons, [string]$Icon) {
     Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
     # Button2 = "No" is what Enter picks. The owner keeps the box in front: there is no window behind it.
     "$([System.Windows.Forms.MessageBox]::Show((New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }), $Text, 'RoboPaste', $Buttons, $Icon, $(if ($Buttons -eq 'YesNo') { 'Button2' } else { 'Button1' })))"
 }
+function Get-PasteSettings {
+    # On: offer RoboPaste on Ctrl+V. Ask: every time; otherwise Choice is what happens without asking. In a file of its own,
+    # so that a window that saves its update settings later on does not put an old answer back.
+    $s = [pscustomobject]@{ On=$false; Ask=$true; Choice='robopaste' }
+    try {
+        $j = [IO.File]::ReadAllText((Join-Path $AppDir 'paste.json')) | ConvertFrom-Json
+        if ($j.On -is [bool]) { $s.On = $j.On }
+        if ($j.Ask -is [bool]) { $s.Ask = $j.Ask }
+        if ($j.Choice -in 'robopaste','windows') { $s.Choice = [string]$j.Choice }
+    } catch { }
+    $s
+}
+function Save-PasteSettings($s) {
+    [IO.File]::WriteAllText((Join-Path $AppDir 'paste.json'), (ConvertTo-Json ([ordered]@{ On=[bool]$s.On; Ask=[bool]$s.Ask; Choice=[string]$s.Choice })))
+    [void][RoboPaste.Paste]::Tell((Get-WatchName), [RoboPaste.Paste]::Settings)
+}
+function Get-WatchName { "RoboPaste.Watch $AppDir" }
+function Set-PasteWatch([bool]$On) {
+    $target = Join-Path $AppDir 'RoboPaste.ps1'; $user = [Microsoft.Win32.Registry]::CurrentUser
+    $key = if ($On) { $user.CreateSubKey($RunKey) } else { $user.OpenSubKey($RunKey, $true) }     # switching off makes nothing
+    try {
+        if ($On) {
+            $con = Join-Path $env:SystemRoot 'System32\conhost.exe'; $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $run = "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -STA -File `"$target`" -Watch"
+            $key.SetValue('RoboPaste', "`"$con`" $run")
+            Start-Process $con -ArgumentList $run -WorkingDirectory $env:SystemRoot      # it takes the place of one that is running
+        } else {
+            # Only an entry that is ours.
+            if ($key -and "$($key.GetValue('RoboPaste'))".IndexOf("`"$target`"", [StringComparison]::OrdinalIgnoreCase) -ge 0) { $key.DeleteValue('RoboPaste', $false) }
+            [void][RoboPaste.Paste]::Tell((Get-WatchName), 0x10)
+        }
+    } finally { if ($key) { $key.Close() } }
+}
+function Get-ViewFolder([IntPtr]$Top, [IntPtr]$View) {
+    # The folder that list of files shows, or '' when it is not a real folder (This PC, a library, a zip).
+    if ([RoboPaste.Paste]::IsDesktop($Top)) { return [Environment]::GetFolderPath('DesktopDirectory') }
+    foreach ($w in @((New-Object -ComObject Shell.Application).Windows())) {
+        if ($w -and [RoboPaste.Paste]::ViewOf($w) -eq $View) { $p = "$($w.Document.Folder.Self.Path)"; if ([IO.Directory]::Exists($p)) { return $p }; return '' }
+    }
+    ''
+}
+function Test-OwnFolder([string[]]$Files, [string]$Folder) {
+    # Pasted where they came from: Windows makes a "- Copy", RoboPaste cannot.
+    foreach ($f in $Files) { if ("$([IO.Path]::GetDirectoryName($f))".TrimEnd('\') -ieq $Folder.TrimEnd('\')) { return $true } }
+    $false
+}
 function Uninstall-Menu {
+    Set-PasteWatch $false
     foreach ($k in $MenuKeys) { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($k, $false) }
     if ($StartMenuDir) { $link = Join-Path $StartMenuDir 'RoboPaste.lnk'; if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force -ErrorAction Stop } }
     $target = Join-Path $AppDir 'RoboPaste.ps1'
     if ($ScriptPath -ieq $target -and [IO.File]::Exists($target)) { $script:RemovedCopy = [IO.File]::ReadAllBytes($target) }
     # Only files RoboPaste made itself, by name.
-    foreach ($f in @($target, (Join-Path $AppDir 'settings.json')) + @(if ([IO.Directory]::Exists($AppDir)) { [IO.Directory]::GetFiles($AppDir, 'RoboPaste.ps1.*.tmp') })) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction Stop } }
+    foreach ($f in @($target, (Join-Path $AppDir 'settings.json'), (Join-Path $AppDir 'paste.json')) + @(if ([IO.Directory]::Exists($AppDir)) { [IO.Directory]::GetFiles($AppDir, 'RoboPaste.ps1.*.tmp') })) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction Stop } }
     # The compiled code, then the folder itself, but only when nothing else is in it.
     try {
         foreach ($d in [IO.Directory]::GetFiles($AppDir, 'RoboPaste.*.dll')) { if ($d -like '*.dll') { try { [IO.File]::Delete($d) } catch { } } }
@@ -1080,6 +1261,14 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
         </Grid>
       </StackPanel>
     </Border>
+    <!-- Ctrl+V -->
+    <Border x:Name="PasteCard" Style="{StaticResource Card}" Padding="18,10" Margin="0,0,0,12" Visibility="Collapsed">
+      <StackPanel>
+        <CheckBox x:Name="PasteOn" Foreground="{DynamicResource Brush.Foreground}" Content="Offer RoboPaste when I press Ctrl+V in File Explorer"/>
+        <CheckBox x:Name="PasteAsk" Margin="22,6,0,0" Foreground="{DynamicResource Brush.Foreground}" Content="Ask every time"/>
+        <TextBlock x:Name="PasteText" Style="{StaticResource Text.Muted}" Margin="22,4,0,0"/>
+      </StackPanel>
+    </Border>
     <!-- updates -->
     <Border x:Name="UpdateCard" Style="{StaticResource Card}" Padding="18,10" Margin="0,0,0,12" Visibility="Collapsed">
       <DockPanel>
@@ -1144,6 +1333,98 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
   </StackPanel>
 </Window>
 '@
+if ($Watch) {
+    # The question box: the same window with other contents, so it has the same colours and buttons. Made once and then
+    # only hidden, so that it is there at once.
+    $xaml.DocumentElement.RemoveChild($xaml.DocumentElement.SelectSingleNode('*[local-name()="Window.TaskbarItemInfo"]')) | Out-Null
+    $body = $xaml.DocumentElement.SelectSingleNode('*[local-name()="StackPanel"]')
+    $body.InnerXml = @'
+<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Margin="4,2,4,6">
+  <TextBlock x:Name="Head" Style="{StaticResource Text.Heading}" TextTrimming="CharacterEllipsis"/>
+  <TextBlock x:Name="Folder" Foreground="{DynamicResource Brush.Muted}" Margin="0,4,0,16" TextTrimming="CharacterEllipsis"/>
+  <StackPanel Orientation="Horizontal">
+    <Button x:Name="Robo" Style="{StaticResource Button.Primary}" MinWidth="130" Content="_RoboPaste" IsDefault="True"/>
+    <Button x:Name="Windows" Style="{StaticResource Button.Secondary}" MinWidth="130" Content="_Windows copy"/>
+  </StackPanel>
+  <CheckBox x:Name="Keep" Margin="0,16,0,0" Foreground="{DynamicResource Brush.Foreground}" Content="Re_member my choice and don't ask again"/>
+  <TextBlock Style="{StaticResource Text.Muted}" FontSize="12" Margin="20,3,0,0" Text="To change it later, open RoboPaste from the Start menu."/>
+</StackPanel>
+'@
+    foreach ($a in @{ Width='430'; ResizeMode='NoResize'; WindowStartupLocation='Manual'; AllowDrop='False'; Topmost='True'; ShowInTaskbar='False'; ShowActivated='False'; Left='-20000'; Top='-20000' }.GetEnumerator()) { $xaml.DocumentElement.SetAttribute($a.Key, $a.Value) }
+    $box = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $xaml))
+    $ui = @{}; foreach ($n in 'Head','Folder','Robo','Windows','Keep') { $ui[$n] = $box.FindName($n) }
+    $light = @{}; foreach ($k in @($box.Resources['Theme.Dark'].Keys)) { $light[$k] = $box.Resources[$k] }
+    $W = @{ Set=Get-PasteSettings; Top=[IntPtr]::Zero; Dest=''; Dark=$false; Quit=$false }
+
+    function Update-Hotkey {
+        $want = $W.Set.On -and ($W.Set.Ask -or $W.Set.Choice -eq 'robopaste')
+        [void][RoboPaste.Paste]::Arm($me, ($want -and [RoboPaste.Paste]::HasFiles() -and [RoboPaste.Paste]::IsExplorer([RoboPaste.Native]::GetForegroundWindow())))
+    }
+    # The hotkey comes back a moment after the keystroke was handed on, not before Windows has taken it.
+    $again = New-Object Windows.Threading.DispatcherTimer; $again.Interval = [TimeSpan]::FromMilliseconds(300)
+    $again.Add_Tick({ $again.Stop(); Update-Hotkey })
+    function Send-ToWindows([IntPtr]$To) { try { [void][RoboPaste.Paste]::Send($me, $To) } finally { $again.Stop(); $again.Start() } }
+    function Start-Robo {
+        $i = New-Object Diagnostics.ProcessStartInfo (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'), "-NoProfile -ExecutionPolicy Bypass -STA -File `"$ScriptPath`" -Dest `"$($W.Dest)\.`""
+        $i.UseShellExecute = $false; $i.CreateNoWindow = $true
+        $p = [Diagnostics.Process]::Start($i); [RoboPaste.Paste]::MayTakeFront($p.Id); $p.Dispose()
+    }
+    function Show-Question([int]$Count, [bool]$Cut) {
+        $ui.Head.Text = "$(if ($Cut) { 'Move' } else { 'Copy' }) $(if ($Count -eq 1) { '1 item' } else { '{0:N0} items' -f $Count }) here"
+        $ui.Folder.Text = $W.Dest; $ui.Folder.ToolTip = $W.Dest; $ui.Keep.IsChecked = $false
+        $dark = $Theme -eq 'Dark'
+        if ($Theme -eq 'System') { try { $dark = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' AppsUseLightTheme -ErrorAction Stop).AppsUseLightTheme -eq 0 } catch { } }
+        if ($dark -ne $W.Dark) { $W.Dark = $dark; foreach ($k in $light.Keys) { $box.Resources[$k] = if ($dark) { $box.Resources['Theme.Dark'][$k] } else { $light[$k] } } }
+        [RoboPaste.Paste]::Center($boxHandle, $W.Top); $box.Show(); [void]$box.Activate(); [void]$ui.Robo.Focus()
+        [RoboPaste.Native]::TakeFront($boxHandle, $W.Top)
+    }
+    function Complete-Question([string]$Choice) {
+        if ($ui.Keep.IsChecked) { $W.Set.Ask = $false; $W.Set.Choice = $Choice; try { Save-PasteSettings $W.Set } catch { } }
+        $box.Hide()
+        if ($Choice -eq 'robopaste') { Start-Robo } else { Send-ToWindows $W.Top }
+    }
+    function Receive-Hotkey {
+        if ($box.IsVisible) { [void]$box.Activate(); return }
+        $top = [RoboPaste.Native]::GetForegroundWindow(); $dest = ''; $cut = $false; $files = $null
+        try {
+            if ([RoboPaste.Paste]::IsExplorer($top) -and [RoboPaste.Paste]::HasFiles() -and [IO.File]::Exists($ScriptPath)) {
+                $view = [RoboPaste.Paste]::View($top)
+                if ($view -ne [IntPtr]::Zero) { $dest = Get-ViewFolder $top $view }
+                if ($dest) { $files = [RoboPaste.Paste]::Files($me, [ref]$cut) }
+            }
+        } catch { $dest = '' }
+        if (-not $dest -or -not $files -or (Test-OwnFolder $files $dest)) { Send-ToWindows $top; return }
+        $W.Top = $top; $W.Dest = $dest
+        if ($W.Set.Ask) { Show-Question $files.Count $cut } else { Start-Robo }
+    }
+    $ui.Robo.Add_Click({ Complete-Question 'robopaste' }); $ui.Windows.Add_Click({ Complete-Question 'windows' })
+    $box.Add_PreviewKeyDown({ param($o,$e) if ($e.Key -eq 'Escape') { $e.Handled = $true; $box.Hide() } })
+    $box.Add_Closing({ param($o,$e) if (-not $W.Quit) { $e.Cancel = $true; $box.Hide() } })
+    # Once off the screen, so that the first real question is as quick as the next.
+    $box.Show(); $box.Hide(); $box.ShowActivated = $true; $boxHandle = (New-Object Windows.Interop.WindowInteropHelper $box).Handle
+
+    [void][RoboPaste.Paste]::Tell((Get-WatchName), 0x10)     # one is enough: the newest stays
+    $p = New-Object Windows.Interop.HwndSourceParameters (Get-WatchName); $p.ParentWindow = [IntPtr](-3); $p.WindowStyle = 0
+    $source = New-Object Windows.Interop.HwndSource $p; $me = $source.Handle
+    $source.AddHook([Windows.Interop.HwndSourceHook]{
+        param($h, $m, $a, $b, $handled)
+        try {
+            switch ($m) {
+                0x312  { Receive-Hotkey }                                             # WM_HOTKEY
+                0x31D  { Update-Hotkey }                                              # WM_CLIPBOARDUPDATE
+                0x8001 { Update-Hotkey }
+                0x8002 { $W.Set = Get-PasteSettings; Update-Hotkey }
+                0x10   { [void][RoboPaste.Paste]::Arm($me, $false); $W.Quit = $true; $watchLoop.Continue = $false }   # WM_CLOSE
+            }
+        } catch { }
+        [IntPtr]::Zero
+    })
+    [RoboPaste.Paste]::Listen($me); Update-Hotkey
+    $watchLoop = New-Object Windows.Threading.DispatcherFrame
+    [void][powershell]::Create('CurrentRunspace').AddScript({ [Windows.Threading.Dispatcher]::PushFrame($watchLoop) }).Invoke()     # nested: see the trap above
+    $source.Dispose(); $box.Close()
+    return
+}
 $win = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $xaml))
 $ui = @{}; foreach ($n in $xaml.SelectNodes('//*[@*[local-name()="Name"]]')) { $id = $n.GetAttribute('Name','http://schemas.microsoft.com/winfx/2006/xaml'); if ($id) { $ui[$id] = $win.FindName($id) } }
 $win.Title = 'RoboPaste'
@@ -1188,7 +1469,30 @@ function Set-Phase([string]$Phase) {
         $ui.MenuBox.SetResourceReference([Windows.Controls.Border]::BackgroundProperty, "Brush.${tone}Bg")
         $ui.MenuBox.SetResourceReference([Windows.Controls.Border]::BorderBrushProperty, "Brush.${tone}Border")
     }
-    Show-Update
+    Show-Paste; Show-Update
+}
+# ---- Ctrl+V ----
+$P = @{ Busy=$false }
+function Show-Paste {
+    # Only for an installed and current RoboPaste: the helper runs that copy.
+    $on = $S.Phase -eq 'setup' -and (Test-Menu) -and (Test-MenuCurrent); Show-Part 'PasteCard' $on; if (-not $on) { return }
+    $set = Get-PasteSettings; $P.Busy = $true
+    $ui.PasteOn.IsChecked = $set.On; $ui.PasteAsk.IsChecked = $set.Ask; $P.Busy = $false
+    Show-Part 'PasteAsk' $set.On
+    $ui.PasteText.Text = if (-not $set.On) { 'Starts a small helper when you sign in to Windows.' }
+                         elseif ($set.Ask) { 'A small box asks: RoboPaste or Windows copy.' }
+                         elseif ($set.Choice -eq 'windows') { 'Your remembered choice: Windows copy. Tick this to be asked again.' }
+                         else { 'Ctrl+V goes straight to RoboPaste.' }
+}
+function Set-Paste {
+    # A tick was changed by the user. Not to be asked any more, without a choice from the box, means RoboPaste.
+    if ($P.Busy) { return }
+    try {
+        $set = Get-PasteSettings; $was = $set.On; $set.On = [bool]$ui.PasteOn.IsChecked
+        if ($set.Ask -ne [bool]$ui.PasteAsk.IsChecked) { $set.Ask = -not $set.Ask; $set.Choice = 'robopaste' }
+        Save-PasteSettings $set; if ($set.On -ne $was) { Set-PasteWatch $set.On }
+    } catch { Set-Note "That did not work: $($_.Exception.Message)" 'Danger' }
+    Show-Paste
 }
 # ---- updates: $U.Step is '' (nothing going on), check, download or install ----
 $U = @{ Step=''; Job=$null; Asked=$false; Release=$null; Folder=''; Proc=$null; Text=''; Done=$false; Go=$false; Settings=Get-UpdateSettings }
@@ -1592,6 +1896,7 @@ $ui.BtnMenuRemove.Add_Click({ Update-Menu 'remove' })
 $ui.BtnUpdate.Add_Click({ $U.Go = Test-Newer $U.Settings.Latest; Start-Update 'check' $true })
 $keep = { if ($U.Settings.Check -ne [bool]$ui.UpdateWeekly.IsChecked) { $U.Settings.Check = [bool]$ui.UpdateWeekly.IsChecked; Save-UpdateSettings $U.Settings } }
 $ui.UpdateWeekly.Add_Checked($keep); $ui.UpdateWeekly.Add_Unchecked($keep)     # not Click: screen readers toggle without one
+foreach ($x in $ui.PasteOn, $ui.PasteAsk) { $x.Add_Checked({ Set-Paste }); $x.Add_Unchecked({ Set-Paste }) }
 $win.Add_DragOver({ param($o,$e) $e.Effects = if ($S.Phase -eq 'setup' -and $e.Data.GetDataPresent('FileDrop')) { 'Copy' } else { 'None' }; $e.Handled = $true })
 $win.Add_Drop({ param($o,$e) if ($S.Phase -eq 'setup') { $S.Sources = @($e.Data.GetData('FileDrop')); $S.WasCut=$false; Show-Paths } })
 $win.Add_Closing({ param($o,$e)
@@ -1660,6 +1965,8 @@ if ($Dest) {
     $updated = $false
     if (-not $ResultFile -and (Test-Menu) -and -not (Test-MenuCurrent)) { try { Install-Menu; $updated = $true } catch { } }
     Set-Phase 'setup'; Show-Paths
+    # Switched on, but the helper is not there any more.
+    if (-not $ResultFile -and (Test-Menu) -and (Get-PasteSettings).On -and -not [RoboPaste.Paste]::Tell((Get-WatchName), 0)) { try { Set-PasteWatch $true } catch { } }
     if ($updated) { Set-Note ("The installed RoboPaste was updated to this version ($ScriptVersion)." + $(if ($S.WasCut) { ' The files on the clipboard were cut, so they will be moved.' } else { '' })) 'Success' }
 }
 [void]$win.ShowDialog()

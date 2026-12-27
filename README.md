@@ -57,6 +57,22 @@ You can also open **START HERE.bat** directly and pick or drag-and-drop files in
 
 ![The RoboPaste window showing Copy finished after verifying all files](screenshots/finished.png)
 
+## Ctrl+V in File Explorer
+
+This is off until you switch it on. Open **RoboPaste** from the Start menu and tick **Offer RoboPaste when I press Ctrl+V in File Explorer**.
+
+From then on, pressing **Ctrl+V** with files on the clipboard opens a small box with two buttons: **RoboPaste** and **Windows copy**. Esc closes it without pasting anything. It works in File Explorer windows and on the desktop. The normal **Paste** in the right-click menu stays as it is.
+
+**Ask every time** decides whether the box keeps coming. Untick it and Ctrl+V goes straight to RoboPaste. You can also tick **Remember my choice and don't ask again** in the box itself, which works for either button. Tick **Ask every time** to get the box back.
+
+Windows does the paste, without a question, when:
+
+- the files come from the same folder (Windows then makes a copy next to them),
+- the place is not a real folder, such as a zip file or a library,
+- the keyboard is in the address bar, the search box or a file name you are typing.
+
+Switching this on starts a small hidden helper, now and each time you sign in. It is a second PowerShell process and uses about 120 MB of memory. It has no keyboard hook: it only claims Ctrl+V while File Explorer or the desktop is in front and files are on the clipboard, so it does not see anything else you type.
+
 ## Cut and paste
 
 Press **Ctrl+X** instead of **Ctrl+C** and the paste becomes a move. The window says **Moving** and ends with **Move finished**.

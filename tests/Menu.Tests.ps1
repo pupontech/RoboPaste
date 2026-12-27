@@ -42,6 +42,7 @@ public static class Background {   // the menu for the empty space of a folder
 $id = [guid]::NewGuid().ToString('N').Substring(0, 8); $label = "RoboPaste test $id"
 $work = Join-Path ([IO.Path]::GetTempPath()) "RoboPasteMenu-$id"
 $AppDir = "$work\appdir"
+$RunKey = "Software\RoboPasteTest-$id-run"
 $MenuKeys = @($MenuKeys | ForEach-Object { $_ -replace 'RIT\.RoboPaste$', "RIT.RoboPasteTest-$id" })
 $StartMenuDir = "$work\programs"
 $UninstallKey = "Software\RoboPasteTest-$id"
