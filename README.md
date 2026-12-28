@@ -65,7 +65,7 @@ This is off until you switch it on. Open **RoboPaste** from the Start menu and t
 
 From then on, pressing **Ctrl+V** with files on the clipboard opens a small box with two buttons: **RoboPaste** and **Windows copy**. Esc closes it without pasting anything. It works in File Explorer windows and on the desktop. The normal **Paste** in the right-click menu stays as it is.
 
-**Ask every time** decides whether the box keeps coming. Untick it and Ctrl+V goes straight to RoboPaste. You can also tick **Remember my choice and don't ask again** in the box itself, which works for either button. Tick **Ask every time** to get the box back.
+**Ask every time** shows the box each time. Choose **Always use RoboPaste** or **Always use Windows copy** instead and Ctrl+V skips the box. You can also tick **Remember my choice and don't ask again** in the box itself, which works for either button. Choose **Ask every time** to get the box back.
 
 Windows does the paste, without a question, when:
 

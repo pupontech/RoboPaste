@@ -1321,8 +1321,12 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Sys
     <Border x:Name="PasteCard" Style="{StaticResource Card}" Padding="18,10" Margin="0,0,0,12" Visibility="Collapsed">
       <StackPanel>
         <CheckBox x:Name="PasteOn" Foreground="{DynamicResource Brush.Foreground}" Content="Offer RoboPaste when I press Ctrl+V in File Explorer"/>
-        <CheckBox x:Name="PasteAsk" Margin="22,6,0,0" Foreground="{DynamicResource Brush.Foreground}" Content="Ask every time"/>
-        <TextBlock x:Name="PasteText" Style="{StaticResource Text.Muted}" Margin="22,4,0,0"/>
+        <StackPanel x:Name="PasteMode" Margin="22,6,0,0">
+          <RadioButton x:Name="PasteAsk" GroupName="PasteMode" Foreground="{DynamicResource Brush.Foreground}" Content="Ask every time"/>
+          <RadioButton x:Name="PasteRobo" GroupName="PasteMode" Margin="0,4,0,0" Foreground="{DynamicResource Brush.Foreground}" Content="Always use RoboPaste"/>
+          <RadioButton x:Name="PasteWindows" GroupName="PasteMode" Margin="0,4,0,0" Foreground="{DynamicResource Brush.Foreground}" Content="Always use Windows copy"/>
+        </StackPanel>
+        <TextBlock x:Name="PasteText" Style="{StaticResource Text.Muted}" Margin="22,6,0,0"/>
       </StackPanel>
     </Border>
     <!-- updates -->
@@ -1536,19 +1540,22 @@ function Show-Paste {
     # Only for an installed and current RoboPaste: the helper runs that copy.
     $on = $S.Phase -eq 'setup' -and (Test-Menu) -and (Test-MenuCurrent); Show-Part 'PasteCard' $on; if (-not $on) { return }
     $set = Get-PasteSettings; $P.Busy = $true
-    $ui.PasteOn.IsChecked = $set.On; $ui.PasteAsk.IsChecked = $set.Ask; $P.Busy = $false
-    Show-Part 'PasteAsk' $set.On
+    $ui.PasteOn.IsChecked = $set.On; $ui.PasteAsk.IsChecked = $set.Ask
+    $ui.PasteRobo.IsChecked = -not $set.Ask -and $set.Choice -ne 'windows'
+    $ui.PasteWindows.IsChecked = -not $set.Ask -and $set.Choice -eq 'windows'
+    $P.Busy = $false
+    Show-Part 'PasteMode' $set.On
     $ui.PasteText.Text = if (-not $set.On) { 'Starts a small helper when you sign in to Windows.' }
                          elseif ($set.Ask) { 'A small box asks: RoboPaste or Windows copy.' }
-                         elseif ($set.Choice -eq 'windows') { 'Your remembered choice: Windows copy. Tick this to be asked again.' }
-                         else { 'Ctrl+V goes straight to RoboPaste.' }
+                         elseif ($set.Choice -eq 'windows') { 'Ctrl+V always uses Windows copy.' }
+                         else { 'Ctrl+V always uses RoboPaste.' }
 }
-function Set-Paste {
-    # A tick was changed by the user. Not to be asked any more, without a choice from the box, means RoboPaste.
+function Set-Paste([string]$Mode = '') {
+    # A tick or a choice was changed by the user. Mode is the choice just clicked, if any.
     if ($P.Busy) { return }
     try {
         $set = Get-PasteSettings; $was = $set.On; $set.On = [bool]$ui.PasteOn.IsChecked
-        if ($set.Ask -ne [bool]$ui.PasteAsk.IsChecked) { $set.Ask = -not $set.Ask; $set.Choice = 'robopaste' }
+        if ($Mode) { $set.Ask = $Mode -eq 'ask'; if ($Mode -ne 'ask') { $set.Choice = $Mode } }
         Save-PasteSettings $set; if ($set.On -ne $was) { Set-PasteWatch $set.On }
     } catch { Set-Note "That did not work: $($_.Exception.Message)" 'Danger' }
     Show-Paste
@@ -1967,7 +1974,8 @@ $ui.BtnMenuRemove.Add_Click({ Update-Menu 'remove' })
 $ui.BtnUpdate.Add_Click({ $U.Go = Test-Newer $U.Settings.Latest; Start-Update 'check' $true })
 $keep = { if ($U.Settings.Check -ne [bool]$ui.UpdateWeekly.IsChecked) { $U.Settings.Check = [bool]$ui.UpdateWeekly.IsChecked; Save-UpdateSettings $U.Settings } }
 $ui.UpdateWeekly.Add_Checked($keep); $ui.UpdateWeekly.Add_Unchecked($keep)     # not Click: screen readers toggle without one
-foreach ($x in $ui.PasteOn, $ui.PasteAsk) { $x.Add_Checked({ Set-Paste }); $x.Add_Unchecked({ Set-Paste }) }
+$ui.PasteOn.Add_Checked({ Set-Paste }); $ui.PasteOn.Add_Unchecked({ Set-Paste })
+$ui.PasteAsk.Add_Checked({ Set-Paste 'ask' }); $ui.PasteRobo.Add_Checked({ Set-Paste 'robopaste' }); $ui.PasteWindows.Add_Checked({ Set-Paste 'windows' })
 $win.Add_DragOver({ param($o,$e) $e.Effects = if ($S.Phase -eq 'setup' -and $e.Data.GetDataPresent('FileDrop')) { 'Copy' } else { 'None' }; $e.Handled = $true })
 $win.Add_Drop({ param($o,$e) if ($S.Phase -eq 'setup') { $S.Sources = @($e.Data.GetData('FileDrop')); $S.WasCut=$false; Show-Paths } })
 $win.Add_Closing({ param($o,$e)
