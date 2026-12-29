@@ -20,7 +20,9 @@ Before starting a copy, RoboPaste checks what kind of storage sits on both the s
 
 Hard drives and flash sticks slow down when eight transfers fight over the same disk, so RoboPaste drops to one file at a time (`/MT:1`). SSDs and network shares run eight files at once (`/MT:8`) to keep throughput high. When either side is a network share, retries increase to `/R:5 /W:5` to ride out short Wi-Fi or SMB drops, and `/J` is turned off so Windows keeps SMB caching active. When either side is a FAT or FAT32 stick, RoboPaste adds `/DST`, so a one-hour difference caused by daylight saving time does not make a file look changed.
 
-Base flags used on every copy: `/E /COPY:DAT /DCOPY:DAT /FFT /XJ`. RoboPaste never runs `/MIR`, `/PURGE`, or `/MOVE`. A cut (**Ctrl+X**) is copied the same way, and RoboPaste removes the originals itself afterwards (see [Cut and paste](#cut-and-paste)).
+Restartable mode uses `/Z` and turns off `/J`. It is automatic for network shares and devices detected as USB sticks or memory cards. You can turn it on for other drives in **Advanced options**.
+
+Robocopy jobs use `/COPY:DAT /DCOPY:DAT /FFT /XJ` and add `/E` for folders. RoboPaste never runs `/MIR`, `/PURGE`, or `/MOVE`. A cut (**Ctrl+X**) is copied the same way, and RoboPaste removes the originals itself afterwards (see [Cut and paste](#cut-and-paste)).
 
 ## Requirements
 
@@ -39,7 +41,7 @@ Installing adds **Paste with Robocopy** to the right-click menu and **RoboPaste*
 
 ## Updates
 
-Open **RoboPaste** from the Start menu and click **Check for updates**. If there is a newer version, the button changes to **Update to** that version, and one more click installs it.
+Open **RoboPaste** from the Start menu and click **Check for updates**. If there is a newer version, the button changes to **Update to** that version, and one more click installs it. When the update is installed, RoboPaste closes and opens the new version by itself.
 
 RoboPaste also checks by itself once a week, when one of its windows opens. It only tells you about a new version and never installs one without a click. Untick **Check for updates once a week** to turn that off.
 
@@ -58,6 +60,15 @@ The [releases page](https://github.com/pupontech/RoboPaste/releases) lists what 
 You can also open **START HERE.bat** directly and pick or drag-and-drop files in the window. When the copy finishes, RoboPaste compares file sizes and timestamps at the destination and reports **Copy finished**.
 
 ![The RoboPaste window showing Copy finished after verifying all files](screenshots/finished.png)
+
+## Concurrent transfers and verification
+
+When two RoboPaste windows need the same physical disk or network share, one waits. Transfers on independent drives can run together. Cancel a queued transfer to remove it from the queue. If Windows cannot identify a physical disk, RoboPaste uses the volume or drive path instead.
+
+Open RoboPaste from the Start menu and expand **Advanced options**. Changes are saved for future pastes.
+
+- **Verify file contents with SHA-256** reads both files after copying, including pairs that already match in size and date. Files you explicitly skipped are excluded. This takes extra time, especially over a network. A failed check blocks removal of the originals in that move step. RoboPaste checks contents again before removing each original. A same-drive rename needs no copy or checksum.
+- **Use restartable copying on local drives** lets Robocopy keep progress inside large files. This can be slower.
 
 ## Ctrl+V in File Explorer
 
@@ -98,11 +109,16 @@ Files picked or dropped in the window are always copied, never moved.
 
 ## Existing files
 
-If a file already exists at the destination and differs in size or timestamp, RoboPaste pauses and asks whether to replace only older files, keep existing files, or replace all.
+If a file already exists at the destination and differs in size or timestamp, RoboPaste asks whether to replace only older files, keep existing files, keep both, or replace all. **Keep both** leaves the destination file alone and gives the incoming file the next free name, such as `Report (2).pdf`. This works inside subfolders too. Windows copies the numbered files separately after Robocopy finishes the other files.
 
 ![RoboPaste asking how to handle 3 files that already exist](screenshots/already-there.png)
 
-If a transfer gets cut off by a power loss or dropped connection, paste again and choose **Replace all**. Clicking **Cancel** during a copy deletes only unfinished files that the current run created.
+## Recovering a transfer
+
+- If Robocopy reports a failure and a drive or share is offline, leave the window open. RoboPaste checks every three seconds and retries the interrupted command when the original volume or share returns. Reconnect it at the same path.
+- After a crash or reboot, **paste the same selection again** to the same destination. If asked, choose **Replace all** only if you want to replace the listed conflicts. Robocopy can resume partial files created in restartable mode. Numbered copies use a separate Windows copy operation and start over.
+- For failed files, fix the cause (for example, close the app that has a file open) and choose **Retry failed files**. Confirm replacement of the failed paths. RoboPaste retries just those files and checks the affected folders again. If an entire folder could not be read, paste it again once access is restored.
+- **Cancel** during a running Robocopy job cleans up unfinished new files. An interrupted replacement may be incomplete.
 
 ## If nothing happens
 
