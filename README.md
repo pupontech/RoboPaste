@@ -22,7 +22,7 @@ Hard drives and flash sticks slow down when eight transfers fight over the same 
 
 Restartable mode uses `/Z` and turns off `/J`. It is automatic for network shares and devices detected as USB sticks or memory cards. You can turn it on for other drives in **Advanced options**.
 
-Robocopy jobs use `/COPY:DAT /DCOPY:DAT /FFT /XJ` and add `/E` for folders. RoboPaste never runs `/MIR`, `/PURGE`, or `/MOVE`. A cut (**Ctrl+X**) is copied the same way, and RoboPaste removes the originals itself afterwards (see [Cut and paste](#cut-and-paste)).
+Robocopy jobs use `/COPY:DAT /DCOPY:DAT /XJ` and add `/E` for folders. They normally use `/FFT` for a two-second timestamp tolerance. Restartable local copies compare exact times unless FAT or FAT32 is involved. This helps detect incomplete files that already have their full size. RoboPaste never runs `/MIR`, `/PURGE`, or `/MOVE`. A cut (**Ctrl+X**) is copied the same way, and RoboPaste removes the originals itself afterwards (see [Cut and paste](#cut-and-paste)).
 
 ## Requirements
 
@@ -68,7 +68,7 @@ When two RoboPaste windows need the same physical disk or network share, one wai
 Open RoboPaste from the Start menu and expand **Advanced options**. Changes are saved for future pastes.
 
 - **Verify file contents with SHA-256** reads both files after copying, including pairs that already match in size and date. Files you explicitly skipped are excluded. This takes extra time, especially over a network. A failed check blocks removal of the originals in that move step. RoboPaste checks contents again before removing each original. A same-drive rename needs no copy or checksum.
-- **Use restartable copying on local drives** lets Robocopy keep progress inside large files. This can be slower.
+- **Use restartable copying on local drives** lets RoboPaste reuse matching data after an interruption. Comparing existing data takes extra time.
 
 ## Ctrl+V in File Explorer
 
@@ -115,8 +115,9 @@ If a file already exists at the destination and differs in size or timestamp, Ro
 
 ## Recovering a transfer
 
+- For mapped drives, RoboPaste uses the original network path throughout the transfer, including Robocopy's internal retries. If the drive letter changes to another share, RoboPaste stops. Check the original destination before pasting again. A copy may already have arrived there.
 - If Robocopy reports a failure and a drive or share is offline, leave the window open. RoboPaste checks every three seconds and retries the interrupted command when the original volume or share returns. Reconnect it at the same path.
-- After a crash or reboot, **paste the same selection again** to the same destination. If asked, choose **Replace all** only if you want to replace the listed conflicts. Robocopy can resume partial files created in restartable mode. Numbered copies use a separate Windows copy operation and start over.
+- After a crash or reboot, **paste the same selection again** to the same destination. If asked, choose **Replace all** only if you want to replace the listed conflicts. With restartable copying enabled locally, RoboPaste compares complete 1 MiB blocks from the start of each eligible file and writes from the first difference. The completion message shows how much it reused. Files with extra data streams, compressed or encrypted files, sparse files and other special cases go through Robocopy and may start over. Network transfers use Robocopy's restartable mode. Numbered copies start over.
 - For failed files, fix the cause (for example, close the app that has a file open) and choose **Retry failed files**. Confirm replacement of the failed paths. RoboPaste retries just those files and checks the affected folders again. If an entire folder could not be read, paste it again once access is restored.
 - **Cancel** during a running Robocopy job cleans up unfinished new files. An interrupted replacement may be incomplete.
 
