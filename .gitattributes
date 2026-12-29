@@ -7,7 +7,8 @@
 
 *.png binary
 
-# The release zip holds the program only. Pictures and tests stay on GitHub.
+# The release zip holds the program only. Pictures, brand files and tests stay on GitHub.
 screenshots export-ignore
 tests export-ignore
+assets export-ignore
 .gitattributes export-ignore

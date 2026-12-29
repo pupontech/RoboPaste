@@ -31,19 +31,22 @@ try {
 
     # --- install ---
     Install-Menu
-    Assert 'install: the script is copied, no temp file is left' ((Test-Same $target $tool.FullName) -and (Get-Names) -eq 'RoboPaste.ps1') (Get-Names)
+    Assert 'install: script and icon are copied, no temp file is left' ((Test-Same $target $tool.FullName) -and (Get-Names) -eq 'RoboPaste.ico, RoboPaste.ps1') (Get-Names)
+    $ico = [IO.File]::ReadAllBytes("$AppDir\RoboPaste.ico")
+    Assert 'install: icon is a multi-size ICO' ($ico.Length -gt 10000 -and [BitConverter]::ToUInt16($ico, 2) -eq 1 -and [BitConverter]::ToUInt16($ico, 4) -eq 9) "$($ico.Length) bytes, $([BitConverter]::ToUInt16($ico, 4)) images"
     Assert 'install: three menu keys' (@($MenuKeys | Where-Object { Get-Value "$_\command" '' }).Count -eq 3)
     Assert 'menu command is unchanged' ((Get-Value "$($MenuKeys[1])\command" '') -ceq "`"$con`" $run -Dest `"%1\.`"")
+    Assert 'menu icon is RoboPaste' ((Get-Value $MenuKeys[1] 'Icon') -ieq "$AppDir\RoboPaste.ico") (Get-Value $MenuKeys[1] 'Icon')
     $l = Get-Link
     Assert 'shortcut: target' ($l.TargetPath -ieq $con) $l.TargetPath
     Assert 'shortcut: arguments, without -Dest' ($l.Arguments -ceq $run) $l.Arguments
-    Assert 'shortcut: icon' ($l.IconLocation -ieq "$env:SystemRoot\System32\shell32.dll,-16763") $l.IconLocation
+    Assert 'shortcut: icon' ($l.IconLocation -ieq "$AppDir\RoboPaste.ico,0") $l.IconLocation
     Assert 'shortcut: working folder is not the app folder, which could then not be removed' ($l.WorkingDirectory -ieq $env:USERPROFILE) $l.WorkingDirectory
     $ran = & { function Start-Process { param($FilePath, $ArgumentList, $WorkingDirectory) "$FilePath|$ArgumentList|$WorkingDirectory" }; Start-InstalledCopy }
     Assert 'restart after an update opens the installed copy like the shortcut' ($ran -ceq "$con|$run|$($env:USERPROFILE)") $ran
     $want = [ordered]@{ DisplayName='RoboPaste'; DisplayVersion=$ScriptVersion.Substring(1); Publisher='Rubin IT and pupontech'
-        DisplayIcon="$env:SystemRoot\System32\shell32.dll,-16763"; InstallLocation=$AppDir; URLInfoAbout='https://github.com/pupontech/RoboPaste'
-        UninstallString="`"$con`" $run -Uninstall -Ask"; NoModify=1; NoRepair=1; EstimatedSize=[int][Math]::Ceiling((Get-Item -LiteralPath $target).Length / 1KB) }
+        DisplayIcon="$AppDir\RoboPaste.ico"; InstallLocation=$AppDir; URLInfoAbout='https://github.com/pupontech/RoboPaste'
+        UninstallString="`"$con`" $run -Uninstall -Ask"; NoModify=1; NoRepair=1; EstimatedSize=[int][Math]::Ceiling((@(Get-ChildItem -LiteralPath $AppDir -Filter 'RoboPaste*' | Measure-Object Length -Sum)[0].Sum) / 1KB) }
     foreach ($n in $want.Keys) { $v = Get-Value $UninstallKey $n; Assert "Installed apps: $n" ($v -ceq $want[$n]) "$v" }
     $k = $user.OpenSubKey($UninstallKey)
     Assert 'Installed apps: the numbers are DWORDs' (@('NoModify','NoRepair','EstimatedSize' | Where-Object { "$($k.GetValueKind($_))" -ne 'DWord' }).Count -eq 0)
@@ -51,7 +54,7 @@ try {
 
     # --- again ---
     Install-Menu
-    Assert 'repeat install: same files, same shortcut, same entry' ((Get-Names) -eq 'RoboPaste.ps1' -and (Get-Link).Arguments -ceq $run -and (Get-Value $UninstallKey 'DisplayName') -eq 'RoboPaste') (Get-Names)
+    Assert 'repeat install: same files, same shortcut, same entry' ((Get-Names) -eq 'RoboPaste.ico, RoboPaste.ps1' -and (Get-Link).Arguments -ceq $run -and (Get-Value $UninstallKey 'DisplayName') -eq 'RoboPaste') (Get-Names)
 
     # --- from what v0.3 left: old read-only copy, old DLL, Single in empty space, no shortcut, no entry ---
     Uninstall-Menu
