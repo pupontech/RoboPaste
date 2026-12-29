@@ -122,6 +122,30 @@ try {
         }
     }
 
+    # --- exact file times only where every drive keeps them ---
+    $restart = @(Get-Jobs $plan 'overwrite' $false 1 $false $false $true)
+    Assert 'restartable: /Z and still /FFT (exFAT rounds file times)' (@($restart | Where-Object { $_ -match ' /Z(\s|$)' -and $_ -match ' /FFT ' }).Count -eq 2) ($restart -join ' | ')
+    $exact = @(Get-Jobs $plan 'overwrite' $false 1 $false $false $true $true)
+    Assert 'restartable on NTFS: /Z without /FFT' (@($exact | Where-Object { $_ -match ' /Z(\s|$)' -and $_ -notmatch '/FFT' }).Count -eq 2) ($exact -join ' | ')
+    Assert 'exact file times on this NTFS temp folder' ([RoboPaste.Drive]::ExactTimes($work))
+    Assert 'no exact file times assumed for a share' (-not [RoboPaste.Drive]::ExactTimes('\\server\share\folder'))
+    $from = "$work\ex\from"; $to = "$work\ex\to"
+    New-File "$from\a.bin" 'same length' $base; New-File "$to\a.bin" 'same length' $base.AddMilliseconds(5)
+    $one = @{ Items=@(New-Item1 $from $to $true) }
+    foreach ($case in @($false, 0, 1), @($true, 1, 0)) {
+        $tr = [RoboPaste.Transfer]::new(); $tr.LocalResume = $true; $tr.ExactTime = $case[0]
+        $scan = Wait-Scan (New-Scan $one $null $false $false $tr)
+        Assert "5 ms apart, exact=$($case[0]): $($case[1]) differ, $($case[2]) same" ($scan.DiffFiles -eq $case[1] -and $scan.SameFiles -eq $case[2]) "$($scan.DiffFiles)/$($scan.SameFiles)"
+    }
+
+    # --- a mapped drive root is a share path during the transfer ---
+    $share = "$work\rootshare"; $got = "$work\rootgot\Drive Z"
+    New-File "$share\keep.txt" 'k' $base; New-File "$share\`$RECYCLE.BIN\junk.txt" 'j' $base; New-File "$share\System Volume Information\x.dat" 'x' $base
+    foreach ($case in @($true, 1), @($false, 3)) {
+        $scan = Wait-Scan (New-Scan @{ Items=@(New-Item1 $share $got $true $case[0]) } $null)
+        Assert "whole drive by share path, root=$($case[0]): $($case[1]) file(s) to copy" ($scan.NewFiles -eq $case[1]) $scan.NewFiles
+    }
+
     # --- extra room needed when existing files are replaced ---
     $from = "$work\grow\src\Set"; $to = "$work\grow\dst"
     # name, source size, destination size, source age against the destination in seconds

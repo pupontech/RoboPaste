@@ -52,7 +52,7 @@ function Show-StartError($Err) {
 # Any error that stops the script ends up here. Tests get the plain error instead of a box.
 trap { if ($LibOnly -or $ResultFile) { break }; Show-StartError $_; exit 1 }
 
-$ScriptVersion = 'v0.12'
+$ScriptVersion = 'v0.13'
 $Threads = 8                  # files at once; 1 when either side is a hard drive or a USB stick / SD card
 $BigFileAverage = 8MB         # average file size from which unbuffered copying (/J) is used
 $AppDir = if ($env:ROBOPASTE_APPDIR) { $env:ROBOPASTE_APPDIR } else { Join-Path $env:LOCALAPPDATA 'RIT-RoboPaste' }   # the variable is for tests
@@ -79,6 +79,7 @@ namespace RoboPaste {
     public string Mode;
     public bool Verify;
     public bool LocalResume;
+    public bool ExactTime;     // every side keeps 100 ns file times (NTFS, ReFS); exFAT rounds to 10 ms, FAT to 2 s
     public readonly Dictionary<string,List<ResumeFile>> Candidates = new Dictionary<string,List<ResumeFile>>(StringComparer.OrdinalIgnoreCase);
     public readonly Dictionary<string,string> Mappings = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     public void CheckMappings() {
@@ -240,6 +241,7 @@ namespace RoboPaste {
     public long[] ItemDiff, ItemNewer;                                // DiffFiles and NewerFiles of each item by itself
     string probeS, probeD; bool probeOk;
     string[] src, dst; bool[] isDir;
+    public bool[] Roots;      // whole drives; a mapped one is a share path by now and no longer looks like "X:\"
     string itemRoot;
 
     public void Start(string[] s, string[] d, bool[] dir) {
@@ -251,7 +253,7 @@ namespace RoboPaste {
         for (int i = 0; i < src.Length && !Cancel; i++) {
           itemRoot = src[i];
           long diff = DiffFiles, newer = NewerFiles;
-          if (isDir[i]) Walk(src[i], dst[i], true, src[i].TrimEnd('\\').Length == 2, false);
+          if (isDir[i]) Walk(src[i], dst[i], true, src[i].TrimEnd('\\').Length == 2 || (Roots != null && i < Roots.Length && Roots[i]), false);
           else One(src[i], dst[i]);
           ItemDiff[i] = DiffFiles - diff; ItemNewer[i] = NewerFiles - newer;
         }
@@ -416,7 +418,7 @@ namespace RoboPaste {
       // so for a source saved an hour ago it would pass as complete.
       long late = Time(f) - Time(o), off = Math.Abs(late);
       bool sameTime = off <= 20000000 || (Dst && !ours && Math.Abs(off - 36000000000) <= 20000000);
-      if (Transfer != null && Transfer.LocalResume && !Dst) sameTime = off == 0;
+      if (Transfer != null && Transfer.ExactTime) sameTime = off == 0;
       if (IsLink(o) || (o.Attr & 0x10) != 0) { Clashes.Add(where + " (not a regular file)"); return; }
       if (Size(o) == z && sameTime) {
         if (checking && Transfer.Verify && !VerifyPair(from, where)) {
@@ -542,6 +544,14 @@ namespace RoboPaste {
       if (path.StartsWith(@"\\") || !GetVolumePathNameW(path, root, 1024) || GetDriveTypeW(root.ToString()) == 4) return false;
       if (!GetVolumeInformationW(root.ToString(), IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, fs, 64)) return false;
       string n = fs.ToString().ToUpperInvariant(); return n == "FAT" || n == "FAT32";
+    }
+    // Only these keep a file time exactly as NTFS has it. exFAT rounds to 10 ms and FAT to 2 s, so an exact
+    // comparison there calls every copied file different.
+    public static bool ExactTimes(string path) {
+      System.Text.StringBuilder root = new System.Text.StringBuilder(1024), fs = new System.Text.StringBuilder(64);
+      if (path.StartsWith(@"\\") || !GetVolumePathNameW(path, root, 1024) || GetDriveTypeW(root.ToString()) == 4) return false;
+      if (!GetVolumeInformationW(root.ToString(), IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, fs, 64)) return false;
+      string n = fs.ToString().ToUpperInvariant(); return n == "NTFS" || n == "REFS";
     }
     static byte[] Ask(IntPtr h, int id, int size) {
       Query q = new Query(); q.Id = id; byte[] o = new byte[size]; int got;
@@ -918,19 +928,20 @@ function Get-Sides($Plan) {
     foreach ($p in @($Plan.Items | ForEach-Object Source) + $Plan.Dest) {
         $root = [IO.Path]::GetPathRoot($p); $where = if ($p -eq $Plan.Dest) { $p } else { [IO.Path]::GetDirectoryName($p) }
         if (-not $where) { $where = $p }
-        if (-not $roots.ContainsKey($where)) { $roots[$where] = 1; @{ Name=$root.TrimEnd('\'); Kind=[RoboPaste.Drive]::Kind($where); Fat=[RoboPaste.Drive]::IsFat($where) } }
+        if (-not $roots.ContainsKey($where)) { $roots[$where] = 1; @{ Name=$root.TrimEnd('\'); Kind=[RoboPaste.Drive]::Kind($where); Fat=[RoboPaste.Drive]::IsFat($where); Exact=[RoboPaste.Drive]::ExactTimes($where) } }
     }
 }
 
-function Get-Jobs($Plan, [string]$Mode, [bool]$Unbuffered, [int]$Count = $Threads, [bool]$Network = $false, [bool]$Dst = $false, [bool]$Resume = $false) {
+function Get-Jobs($Plan, [string]$Mode, [bool]$Unbuffered, [int]$Count = $Threads, [bool]$Network = $false, [bool]$Dst = $false, [bool]$Resume = $false, [bool]$Exact = $false) {
     # One robocopy command line per folder; loose files are grouped by the folder they are in.
     $retry = if ($Network) { '/R:5 /W:5' } else { '/R:2 /W:2' }
     $sw = "/COPY:DAT /DCOPY:DAT /MT:$Count $retry /FFT /XJ /NP /NDL /NJH /NJS /BYTES /FP"
     if ($Resume) {
         $sw += ' /Z'
         # A preallocated partial file can have the right length and be less
-        # than two seconds newer than its source. Match the scan exactly.
-        if (-not $Network -and -not $Dst) { $sw = $sw.Replace(' /FFT ', ' ') }
+        # than two seconds newer than its source. Match the scan exactly,
+        # which compares exact times only when every drive stores them.
+        if ($Exact) { $sw = $sw.Replace(' /FFT ', ' ') }
     }
     elseif ($Unbuffered -and -not $Network) { $sw += ' /J' }
     if ($Dst) { $sw += ' /DST' }      # the scan must run with Dst too, or the two disagree
@@ -970,6 +981,7 @@ function Get-Steps($Plan, [bool]$Cut) {
 function New-Scan($Plan, $Before, [bool]$Dst = $false, [bool]$Remove = $false, $Transfer = $null) {
     $s = New-Object RoboPaste.Scan; $s.Dst = $Dst; $s.Remove = $Remove
     $s.Transfer = $Transfer
+    $s.Roots = [bool[]]@($Plan.Items | ForEach-Object { [bool]$_.Root })
     if ($null -ne $Before) { $s.Before = $Before }
     $s.Start([string[]]@($Plan.Items | ForEach-Object Source), [string[]]@($Plan.Items | ForEach-Object Target), [bool[]]@($Plan.Items | ForEach-Object IsDir))
     $s
@@ -1017,7 +1029,7 @@ function Get-RetryJobs($Step, $Transfer, [bool]$Dst, [bool]$Resume) {
         }
         $file = @{ Source=$entry.Value; Leaf=[IO.Path]::GetFileName($target); IsDir=$false }
         $plan = @{ Items=@($file); Dest=[IO.Path]::GetDirectoryName($target) }
-        $job = Get-Jobs $plan 'overwrite' $false 1 ($Resume -and -not $Transfer.LocalResume) $Dst $Resume
+        $job = Get-Jobs $plan 'overwrite' $false 1 ($Resume -and -not $Transfer.LocalResume) $Dst $Resume $Transfer.ExactTime
         # An explicitly confirmed retry must also repair equal-size, equal-date corruption.
         if ($Transfer.Repair.Contains($target)) { $job += ' /IS' }
         $job
@@ -2818,7 +2830,8 @@ function Start-QueuedWork {
     }
     try { Protect-MappedPaths $S.Plan $S.Transfer }
     catch { Stop-Work 'failed' $_.Exception.Message; return }
-    if ($S.WasCut -and -not $S.Transfer.Mappings.Count) {
+    # A mapped drive is its share path by now, so a rename inside one share cannot land on another share.
+    if ($S.WasCut) {
         Move-Whole $S.Plan
         if ($S.Plan.Items.Count -eq 0) { Clear-CutClipboard; Stop-Work 'ok' "$($S.Renamed) item(s) moved. Same drive, so nothing had to be copied."; return }
     }
@@ -2827,6 +2840,7 @@ function Start-QueuedWork {
     $S.Sides = @(Get-Sides $S.Plan); $S.Dst = @($S.Sides | Where-Object { $_.Fat }).Count -gt 0
     $S.Resume = $ui.Resume.IsChecked -or @($S.Sides | Where-Object { $_.Kind -in 'network','usb' }).Count -gt 0
     $S.Transfer.LocalResume = $S.Resume -and -not @($S.Sides | Where-Object { $_.Kind -eq 'network' }).Count
+    $S.Transfer.ExactTime = $S.Transfer.LocalResume -and -not $S.Dst -and -not @($S.Sides | Where-Object { -not $_.Exact }).Count
     $S.Scan = New-Scan $S.Plan $null $S.Dst $false $S.Transfer
     Set-Phase 'scan'
 }
@@ -2860,7 +2874,7 @@ function Start-Copy([string]$Mode) {
     $how = Select-Threads $S.Sides; $ui.Hint.Text = $how.Why
     $S.Steps = @(Get-Steps $S.Plan $S.WasCut); $S.StepNo = 0
     $S.Jobs = @(foreach ($step in $S.Steps) {
-        $jobs = @(Get-Jobs $step.Plan $Mode ($count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage) $how.Count $how.Network $S.Dst $S.Resume)
+        $jobs = @(Get-Jobs $step.Plan $Mode ($count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage) $how.Count $how.Network $S.Dst $S.Resume $S.Transfer.ExactTime)
         $made += $jobs.Count; $step.End = $made; $jobs
     })
     $S.JobNo = 0; $S.Base = 0L; $S.Cur = 0L; $S.Reused = 0L; $S.Rate.Clear(); $S.Clock = [Diagnostics.Stopwatch]::StartNew()
@@ -3002,7 +3016,7 @@ function Update-Connection {
     }
     if ($S.Probe.Missing) {
         $ui.Head.Text = 'Waiting for the drive or network share'
-        $ui.Now.Text = $S.Probe.Missing; $ui.Left.Text = 'Will retry automatically when reconnected'; $ui.Right.Text = ''
+        $ui.Now.Text = $S.Probe.Missing; $ui.Left.Text = if ($S.PendingExit -ge 8) { 'Will retry automatically when reconnected' } else { 'Will carry on when it is reconnected at the same path' }; $ui.Right.Text = ''
         $S.Disconnected = $true; $S.Probe = $null; $S.NextProbe = [datetime]::UtcNow.AddSeconds(3)
         return
     }

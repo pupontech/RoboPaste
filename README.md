@@ -22,7 +22,7 @@ Hard drives and flash sticks slow down when eight transfers fight over the same 
 
 Restartable mode uses `/Z` and turns off `/J`. It is automatic for network shares and devices detected as USB sticks or memory cards. You can turn it on for other drives in **Advanced options**.
 
-Robocopy jobs use `/COPY:DAT /DCOPY:DAT /XJ` and add `/E` for folders. They normally use `/FFT` for a two-second timestamp tolerance. Restartable local copies compare exact times unless FAT or FAT32 is involved. This helps detect incomplete files that already have their full size. RoboPaste never runs `/MIR`, `/PURGE`, or `/MOVE`. A cut (**Ctrl+X**) is copied the same way, and RoboPaste removes the originals itself afterwards (see [Cut and paste](#cut-and-paste)).
+Robocopy jobs use `/COPY:DAT /DCOPY:DAT /XJ` and add `/E` for folders. They normally use `/FFT` for a two-second timestamp tolerance. Restartable local copies compare exact times when every drive involved is NTFS or ReFS. This helps detect incomplete files that already have their full size. exFAT, FAT and FAT32 round file times, so the tolerance stays on for them. RoboPaste never runs `/MIR`, `/PURGE`, or `/MOVE`. A cut (**Ctrl+X**) is copied the same way, and RoboPaste removes the originals itself afterwards (see [Cut and paste](#cut-and-paste)).
 
 ## Requirements
 
@@ -90,7 +90,7 @@ Switching this on starts a small hidden helper, now and each time you sign in. I
 
 Press **Ctrl+X** instead of **Ctrl+C** and the paste becomes a move. The window says **Moving** and ends with **Move finished**.
 
-- **Same drive:** Windows renames the files, so nothing is copied and the move takes no time. This applies to items whose name is still free at the destination.
+- **Same drive:** Windows renames the files, so nothing is copied and the move takes no time. This applies to items whose name is still free at the destination. It also works inside one network share, including a mapped drive.
 - **Another drive, or a folder that already exists there:** RoboPaste takes the folders you cut one at a time: it copies a folder, checks every file in it, removes the originals, and goes on to the next. Loose files come last, as one group. Each original is compared with its copy once more right before it is removed.
 
 An original stays where it is when:
@@ -115,7 +115,7 @@ If a file already exists at the destination and differs in size or timestamp, Ro
 
 ## Recovering a transfer
 
-- For mapped drives, RoboPaste uses the original network path throughout the transfer, including Robocopy's internal retries. If the drive letter changes to another share, RoboPaste stops. Check the original destination before pasting again. A copy may already have arrived there.
+- For mapped drives, RoboPaste uses the original network path throughout the transfer, including Robocopy's internal retries. If the drive letter changes to another share, RoboPaste stops. Check the original destination before pasting again. A copy may already have arrived there. If the drive letter is disconnected, RoboPaste waits, even when the copy itself has finished. Reconnect the letter to the same share and it carries on.
 - If Robocopy reports a failure and a drive or share is offline, leave the window open. RoboPaste checks every three seconds and retries the interrupted command when the original volume or share returns. Reconnect it at the same path.
 - After a crash or reboot, **paste the same selection again** to the same destination. If asked, choose **Replace all** only if you want to replace the listed conflicts. With restartable copying enabled locally, RoboPaste compares complete 1 MiB blocks from the start of each eligible file and writes from the first difference. The completion message shows how much it reused. Files with extra data streams, compressed or encrypted files, sparse files and other special cases go through Robocopy and may start over. Network transfers use Robocopy's restartable mode. Numbered copies start over.
 - For failed files, fix the cause (for example, close the app that has a file open) and choose **Retry failed files**. Confirm replacement of the failed paths. RoboPaste retries just those files and checks the affected folders again. If an entire folder could not be read, paste it again once access is restored.
