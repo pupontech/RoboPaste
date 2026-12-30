@@ -50,7 +50,7 @@ function Show-StartError($Err) {
 # Any error that stops the script ends up here. Tests get the plain error instead of a box.
 trap { if ($LibOnly -or $ResultFile) { break }; Show-StartError $_; exit 1 }
 
-$ScriptVersion = 'v0.14'
+$ScriptVersion = 'v0.15'
 $Threads = 8                  # files at once; 1 when either side is a hard drive or a USB stick / SD card
 $BigFileAverage = 8MB         # average file size from which unbuffered copying (/J) is used
 $AppDir = if ($env:ROBOPASTE_APPDIR) { $env:ROBOPASTE_APPDIR } else { Join-Path $env:LOCALAPPDATA 'RIT-RoboPaste' }   # the variable is for tests
@@ -68,6 +68,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.IO;
 using System.Security.Cryptography;
 namespace RoboPaste {
@@ -82,6 +83,7 @@ namespace RoboPaste {
     public readonly Dictionary<string,List<ResumeFile>> Candidates = new Dictionary<string,List<ResumeFile>>(StringComparer.OrdinalIgnoreCase);
     public readonly Dictionary<string,string> Mappings = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     public void CheckMappings() {
+      if (Mappings.Count == 0) return;
       foreach (var m in Mappings)
         if (!String.Equals(Drive.Identity(m.Key), m.Value, StringComparison.OrdinalIgnoreCase))
           throw new IOException("Drive mapping lost or changed: " + m.Key);
@@ -134,7 +136,7 @@ namespace RoboPaste {
     public volatile string Current;
     public string Error;
     public long Reused, Written;
-    readonly byte[] source = new byte[1024*1024], target = new byte[1024*1024];
+    readonly byte[] source = new byte[2*1024*1024], target = new byte[2*1024*1024];
     public LocalResume(Transfer work, string[] roots) {
       ThreadPool.QueueUserWorkItem(delegate {
         try {
@@ -152,6 +154,15 @@ namespace RoboPaste {
         finally { Done = true; }
       });
     }
+    int ReadUpTo(FileStream stream, byte[] buf, int count) {
+      int total = 0;
+      while (total < count && !Cancel) {
+        int n = stream.Read(buf, total, count - total);
+        if (n == 0) break;
+        total += n;
+      }
+      return total;
+    }
     void ContinueFile(ResumeFile f) {
       // Never use an existing reparse point, encrypted, compressed, sparse,
       // read-only or multi-stream file as a resume buffer.
@@ -159,27 +170,51 @@ namespace RoboPaste {
       bool writing = false;
       try {
         if ((File.GetAttributes(f.Target) & FileAttributes.ReparsePoint) != 0) return;
-        using (var input = new FileStream(f.Source, FileMode.Open, FileAccess.Read, FileShare.Read))
-        using (var output = new FileStream(f.Target, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
+        using (var input = new FileStream(f.Source, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan))
+        using (var output = new FileStream(f.Target, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.SequentialScan)) {
           Info a, b;
           if (!GetFileInformationByHandle(input.SafeFileHandle, out a) || !GetFileInformationByHandle(output.SafeFileHandle, out b) ||
               b.Links != 1 || ((a.Attr | b.Attr) & ~0x20A6u) != 0 || a.Time != f.SourceTime || b.Time != f.TargetTime ||
               input.Length != f.Length || output.Length != f.TargetLength) return;
           long matched = 0;
-          while (input.Position < input.Length) {
-            while (Paused && !Cancel) Thread.Sleep(50);
-            if (Cancel) return;
-            int n = input.Read(source, 0, source.Length);
-            if (n == 0) throw new EndOfStreamException();
-            if (!writing) {
-              int m = output.Read(target, 0, n);
-              if (m == n && memcmp(source, target, (UIntPtr)(uint)n) == 0) { matched += n; continue; }
-              if (matched == 0) return;
-              output.Position = matched;
-              writing = true;
+          bool parallel = f.TargetLength >= 2 * 1024 * 1024;
+          using (var done = parallel ? new ManualResetEventSlim(false) : null) {
+            while (input.Position < input.Length) {
+              while (Paused && !Cancel) Thread.Sleep(50);
+              if (Cancel) return;
+              int n, m = 0;
+              if (!writing && parallel && output.Position < output.Length) {
+                int want = (int)Math.Min(source.Length, input.Length - input.Position);
+                Exception err = null;
+                done.Reset();
+                ThreadPool.QueueUserWorkItem(delegate {
+                  try { m = ReadUpTo(output, target, want); } catch (Exception e) { err = e; } finally { done.Set(); }
+                });
+                try { n = ReadUpTo(input, source, want); }
+                finally { done.Wait(); }
+                if (err != null) throw err;
+                if (Cancel) return;
+                if (n == 0) throw new EndOfStreamException();
+                if (m == n && memcmp(source, target, (UIntPtr)(uint)n) == 0) { matched += n; continue; }
+                if (matched == 0) return;
+                output.Position = matched;
+                writing = true;
+              } else {
+                n = ReadUpTo(input, source, source.Length);
+                if (Cancel) return;
+                if (n == 0) throw new EndOfStreamException();
+                if (!writing) {
+                  m = ReadUpTo(output, target, n);
+                  if (Cancel) return;
+                  if (m == n && memcmp(source, target, (UIntPtr)(uint)n) == 0) { matched += n; continue; }
+                  if (matched == 0) return;
+                  output.Position = matched;
+                  writing = true;
+                }
+              }
+              output.Write(source, 0, n);
+              Interlocked.Add(ref Written, n);
             }
-            output.Write(source, 0, n);
-            Interlocked.Add(ref Written, n);
           }
           if (Cancel) return;
           if (writing) output.Flush(true);
@@ -212,6 +247,7 @@ namespace RoboPaste {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetFileAttributesW(string p, uint a);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string n, uint a, uint s, IntPtr p, uint c, uint f, IntPtr t);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)] static extern int memcmp(byte[] a, byte[] b, UIntPtr n);
     static readonly IntPtr Bad = new IntPtr(-1);
     const uint None = 0xFFFFFFFF;
 
@@ -243,23 +279,31 @@ namespace RoboPaste {
     string probeS, probeD; bool probeOk;
     string[] src, dst; bool[] isDir;
     public bool[] Roots;      // whole drives; a mapped one is a share path by now and no longer looks like "X:\"
+    public int Workers = 1;
     string itemRoot;
+    readonly object sync = new object();
+    readonly ManualResetEventSlim doneEvent = new ManualResetEventSlim(false);
+    struct VerifyWork { public string From, Where, Original; public bool Take; }
 
+    public bool WaitDone(int ms) { return Done || doneEvent.Wait(ms); }
     public void Start(string[] s, string[] d, bool[] dir) {
       src = s; dst = d; isDir = dir; ItemNewFiles = new long[s.Length]; ItemNewBytes = new long[s.Length];
       Thread t = new Thread(Run); t.IsBackground = true; t.Start();
     }
     void Run() {
       try {
+        List<VerifyWork> loosePending = Workers > 1 && (Remove || (Transfer != null && Before != null && (Transfer.Verify || Transfer.Moving))) ? new List<VerifyWork>() : null;
         for (int i = 0; i < src.Length && !Cancel; i++) {
           itemRoot = src[i];
           long files = NewFiles, bytes = NewBytes;
           if (isDir[i]) Walk(src[i], dst[i], true, src[i].TrimEnd('\\').Length == 2 || (Roots != null && i < Roots.Length && Roots[i]), false);
-          else One(src[i], dst[i]);
+          else One(src[i], dst[i], loosePending);
           ItemNewFiles[i] = NewFiles - files; ItemNewBytes[i] = NewBytes - bytes;
         }
+        if (loosePending != null && loosePending.Count > 0) FlushVerify(loosePending);
       } catch (Exception e) { Fatal = e.Message; }
       Done = true;
+      doneEvent.Set();
     }
     static string Long(string p) {
       if (p.StartsWith(@"\\?\")) return p;
@@ -281,7 +325,7 @@ namespace RoboPaste {
       if (err != 2 && err != 3) { Left(s, err); return false; }
       probeOk = true; return true;
     }
-    void Left(string what, int err) { Stayed++; if (NotRemoved.Count < 200) NotRemoved.Add(what + "  (Windows error " + err + ")"); }
+    void Left(string what, int err) { Interlocked.Increment(ref Stayed); lock (sync) { if (NotRemoved.Count < 200) NotRemoved.Add(what + "  (Windows error " + err + ")"); } }
     // Read-only files and folders are moved by Explorer too. The mark is put back when removing still fails.
     static int TakeDirectory(string p) {
       if (RemoveDirectoryW(p)) return 0;
@@ -294,11 +338,11 @@ namespace RoboPaste {
     void Drop(string from, FileStream input) {
       string p = Long(from);
       int delete = 1;
-      if (SetFileInformationByHandle(input.SafeFileHandle, 4, ref delete, 4)) { Removed++; return; }
+      if (SetFileInformationByHandle(input.SafeFileHandle, 4, ref delete, 4)) { Interlocked.Increment(ref Removed); return; }
       int err = Marshal.GetLastWin32Error();
       uint a = GetFileAttributesW(p);
       if (err == 5 && a != None && (a & 1) != 0 && SetFileAttributesW(p, a == 1 ? 0x80 : a & ~1u)) {
-        if (SetFileInformationByHandle(input.SafeFileHandle, 4, ref delete, 4)) { Removed++; return; }
+        if (SetFileInformationByHandle(input.SafeFileHandle, 4, ref delete, 4)) { Interlocked.Increment(ref Removed); return; }
         err = Marshal.GetLastWin32Error(); SetFileAttributesW(p, a);
       }
       Left(from, err);
@@ -337,11 +381,12 @@ namespace RoboPaste {
       if (look) {
         List<FindData> b = new List<FindData>();
         if (List(d, b, out err)) {
-          there = new Dictionary<string, FindData>(StringComparer.OrdinalIgnoreCase);
+          there = new Dictionary<string, FindData>(b.Count, StringComparer.OrdinalIgnoreCase);
           foreach (FindData x in b) there[x.Name] = x;
         } else if (err != 2 && err != 3) { unknown = true; NoDest(d, err); }
       }
       bool take = Remove && there != null && !root && TwoPlaces(s, d);
+      List<VerifyWork> pending = Workers > 1 && (take || (Transfer != null && Before != null && (Transfer.Verify || Transfer.Moving))) ? new List<VerifyWork>() : null;
       foreach (FindData f in a) {
         if (Cancel) return;
         if (IsLink(f)) { Links++; continue; }
@@ -351,15 +396,16 @@ namespace RoboPaste {
           if (has && IsLink(o)) { Clashes.Add(Join(d, f.Name) + " (destination link or junction)"); continue; }
           if (has && (o.Attr & 0x10) == 0) { Clashes.Add(Join(d, f.Name) + "  (a file is in the way of this folder)"); continue; }
           Walk(Join(s, f.Name), Join(d, f.Name), has, false, unknown);
-        } else Count(f, has, o, Join(d, f.Name), unknown, Join(s, f.Name), take);
+        } else Count(f, has, o, Join(d, f.Name), unknown, Join(s, f.Name), take, pending);
       }
+      if (pending != null && pending.Count > 0) FlushVerify(pending);
       // Only a folder that is empty by now goes: Windows refuses any other (error 145), and that is no fault.
       if (take && !Cancel) {
         if (Transfer != null) Transfer.CheckMappings();
         err = TakeDirectory(Long(s)); if (err != 0 && err != 145) Left(s, err);
       }
     }
-    void One(string s, string d) {
+    void One(string s, string d, List<VerifyWork> pending) {
       FindData f, o; IntPtr h = FindFirstFileW(Long(s), out f);
       if (h == Bad) { Unreadable.Add(s + "  (Windows error " + Marshal.GetLastWin32Error() + ")"); return; }
       FindClose(h);
@@ -368,33 +414,93 @@ namespace RoboPaste {
       bool has = h != Bad, unknown = !has && err != 2 && err != 3;
       if (has) FindClose(h); else if (unknown) NoDest(d, err);
       string sp = System.IO.Path.GetDirectoryName(s), dp = System.IO.Path.GetDirectoryName(d);
-      Count(f, has, o, d, unknown, s, Remove && has && sp != null && dp != null && TwoPlaces(sp, dp));
+      Count(f, has, o, d, unknown, s, Remove && has && sp != null && dp != null && TwoPlaces(sp, dp), pending);
     }
     // Open with extended paths just like the directory walk. Do not read through
     // a writer while checking a file. Check cancellation between blocks.
-    byte[] block;
+    byte[] block, block2;
     static FileStream OpenForCheck(string path, bool deleting) {
       var h = new Microsoft.Win32.SafeHandles.SafeFileHandle(CreateFileW(Long(path), deleting ? 0x80010000u : 0x80000000u, 1, IntPtr.Zero, 3, 0x08000000, IntPtr.Zero), true);
       if (h.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
       try { return new FileStream(h, FileAccess.Read); }
       catch { h.Dispose(); throw; }
     }
-    byte[] Digest(FileStream stream) {
-      using (var sha = SHA256.Create()) {
-        if (block == null) block = new byte[1024 * 1024];
+    static HashAlgorithm NewSha256() {
+      try { return new SHA256Cng(); } catch { return SHA256.Create(); }
+    }
+    byte[] Digest(FileStream stream, byte[] buf) {
+      using (var sha = NewSha256()) {
         int n;
-        while (!Cancel && (n = stream.Read(block, 0, block.Length)) > 0) sha.TransformBlock(block, 0, n, block, 0);
-        sha.TransformFinalBlock(block, 0, 0);
+        while (!Cancel && (n = stream.Read(buf, 0, buf.Length)) > 0) sha.TransformBlock(buf, 0, n, buf, 0);
+        sha.TransformFinalBlock(buf, 0, 0);
         return sha.Hash;
       }
     }
-    bool VerifyPair(string from, string where, bool deleting) {
+    bool HashEqual(FileStream input, FileStream output, byte[] b1, byte[] b2, bool allowParallel) {
+      byte[] h1, h2 = null;
+      if (allowParallel && input.Length >= 262144) {
+        Exception err = null;
+        using (var done = new ManualResetEventSlim(false)) {
+          ThreadPool.QueueUserWorkItem(delegate {
+            try { h2 = Digest(output, b2); } catch (Exception e) { err = e; } finally { done.Set(); }
+          });
+          try { h1 = Digest(input, b1); }
+          finally { done.Wait(); }
+        }
+        if (err != null) throw err;
+      } else {
+        h1 = Digest(input, b1);
+        if (Cancel) return false;
+        h2 = Digest(output, b2);
+      }
+      if (Cancel || h1.Length != h2.Length) return false;
+      for (int i = 0; i < h1.Length; i++) if (h1[i] != h2[i]) return false;
+      return true;
+    }
+    int ReadFull(FileStream stream, byte[] buf) {
+      int total = 0;
+      while (total < buf.Length && !Cancel) {
+        int n = stream.Read(buf, total, buf.Length - total);
+        if (n == 0) break;
+        total += n;
+      }
+      return total;
+    }
+    bool BytesEqual(FileStream input, FileStream output, byte[] b1, byte[] b2, bool allowParallel) {
+      bool parallel = allowParallel && input.Length >= 262144;
+      using (var done = parallel ? new ManualResetEventSlim(false) : null) {
+        while (!Cancel) {
+          int n1, n2 = 0;
+          if (parallel) {
+            Exception err = null;
+            done.Reset();
+            ThreadPool.QueueUserWorkItem(delegate {
+              try { n2 = ReadFull(output, b2); } catch (Exception e) { err = e; } finally { done.Set(); }
+            });
+            try { n1 = ReadFull(input, b1); }
+            finally { done.Wait(); }
+            if (err != null) throw err;
+          } else {
+            n1 = ReadFull(input, b1);
+            if (Cancel) return false;
+            n2 = ReadFull(output, b2);
+          }
+          if (Cancel) return false;
+          if (n1 != n2) return false;
+          if (n1 == 0) return true;
+          if (memcmp(b1, b2, (UIntPtr)(uint)n1) != 0) return false;
+        }
+      }
+      return false;
+    }
+    bool VerifyPairCore(string from, string where, bool deleting, byte[] b1, byte[] b2, bool allowParallel) {
       Current = where;
+      bool hash = !deleting && Transfer != null && Transfer.Verify;
       try {
         using (var input = OpenForCheck(from, deleting))
         using (var output = OpenForCheck(where, false)) {
-          if (BitConverter.ToString(Digest(input)) == BitConverter.ToString(Digest(output)) && !Cancel) {
-            Checked++;
+          if (input.Length == output.Length && (hash ? HashEqual(input, output, b1, b2, allowParallel) : BytesEqual(input, output, b1, b2, allowParallel)) && !Cancel) {
+            Interlocked.Increment(ref Checked);
             if (deleting) {
               if (Transfer != null) Transfer.CheckMappings();
               if (!Cancel) Drop(from, input);
@@ -402,9 +508,37 @@ namespace RoboPaste {
             return true;
           }
         }
-        if (!Cancel) Problems.Add("SHA-256 mismatch: " + where);
-      } catch (Exception e) { Problems.Add("Cannot verify " + where + " (" + e.Message + ")"); }
+        if (!Cancel) lock (sync) { Problems.Add((hash ? "SHA-256 mismatch: " : "Content mismatch: ") + where); }
+      } catch (Exception e) { lock (sync) { Problems.Add("Cannot verify " + where + " (" + e.Message + ")"); } }
       return false;
+    }
+    bool VerifyPair(string from, string where, bool deleting) {
+      if (block == null) block = new byte[2 * 1024 * 1024];
+      if (block2 == null) block2 = new byte[2 * 1024 * 1024];
+      return VerifyPairCore(from, where, deleting, block, block2, true);
+    }
+    void FlushVerify(List<VerifyWork> pending) {
+      if (pending.Count == 1) {
+        var w = pending[0];
+        if (!Cancel) {
+          if (VerifyPair(w.From, w.Where, w.Take)) SameFiles++;
+          else { Failed[w.Original] = w.From; if (Transfer != null) Transfer.Repair.Add(w.Original); DiffFiles++; }
+        }
+        return;
+      }
+      Parallel.ForEach(pending, new ParallelOptions { MaxDegreeOfParallelism = Workers },
+        () => new byte[][] { new byte[2 * 1024 * 1024], new byte[2 * 1024 * 1024] },
+        (w, state, bufs) => {
+          if (Cancel) { state.Stop(); return bufs; }
+          if (VerifyPairCore(w.From, w.Where, w.Take, bufs[0], bufs[1], false)) {
+            Interlocked.Increment(ref SameFiles);
+          } else {
+            lock (sync) { Failed[w.Original] = w.From; if (Transfer != null) Transfer.Repair.Add(w.Original); }
+            Interlocked.Increment(ref DiffFiles);
+          }
+          return bufs;
+        },
+        bufs => { });
     }
     delegate uint Progress(long total, long done, long size, long copied, uint index, uint reason, IntPtr src, IntPtr dst, IntPtr data);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -428,7 +562,7 @@ namespace RoboPaste {
       }
       return null;
     }
-    void Count(FindData f, bool has, FindData o, string where, bool unknown, string from, bool take) {
+    void Count(FindData f, bool has, FindData o, string where, bool unknown, string from, bool take, List<VerifyWork> pending) {
       if (has && (o.Attr & 0x10) != 0) { Clashes.Add(where + "  (a folder is in the way of this file)"); return; }
       long z = Size(f); Files++; Bytes += z;
       if (unknown) return;                                            // neither new nor existing: never in Fresh
@@ -456,9 +590,11 @@ namespace RoboPaste {
       if (Size(o) == z && sameTime) {
         // Robocopy can skip an unrelated file of the same size and date. Check such
         // pairs before clearing the step, and never discard an original on metadata alone.
-        if ((take || (checking && (Transfer.Verify || (Transfer.Moving && !ours)))) &&
-            !VerifyPair(from, where, take)) {
-          Failed[original] = from; if (Transfer != null) Transfer.Repair.Add(original); DiffFiles++; return;
+        if (take || (checking && (Transfer.Verify || (Transfer.Moving && !ours)))) {
+          if (pending != null) { pending.Add(new VerifyWork { From = from, Where = where, Original = original, Take = take }); return; }
+          if (!VerifyPair(from, where, take)) {
+            Failed[original] = from; if (Transfer != null) Transfer.Repair.Add(original); DiffFiles++; return;
+          }
         }
         SameFiles++;
         return;
@@ -570,6 +706,7 @@ namespace RoboPaste {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string n, uint a, uint s, IntPtr p, uint c, uint f, IntPtr t);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(IntPtr h, uint c, ref Query q, int ql, byte[] o, int ol, out int got, IntPtr v);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)] static extern int memcmp(byte[] a, byte[] b, UIntPtr n);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool GetVolumePathNameW(string p, System.Text.StringBuilder b, int n);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool GetVolumeNameForVolumeMountPointW(string p, System.Text.StringBuilder b, int n);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern uint GetDriveTypeW(string p);
@@ -690,6 +827,7 @@ namespace RoboPaste {
     [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, ref JobLimits l, int size);
     [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)] static extern int memcmp(byte[] a, byte[] b, UIntPtr n);
     static readonly object JobLock = new object();
     static IntPtr job;                                                // never closed on purpose
     public static bool KillWithMe(IntPtr processHandle) {
@@ -1016,9 +1154,9 @@ function Get-Steps($Plan, [bool]$Cut) {
     foreach ($s in $sets) { @{ Plan=@{ Items=@($s); Dest=$Plan.Dest }; End=0; Exit=0 } }
 }
 
-function New-Scan($Plan, $Before, [bool]$Dst = $false, [bool]$Remove = $false, $Transfer = $null) {
+function New-Scan($Plan, $Before, [bool]$Dst = $false, [bool]$Remove = $false, $Transfer = $null, [int]$Workers = 1) {
     $s = New-Object RoboPaste.Scan; $s.Dst = $Dst; $s.Remove = $Remove
-    $s.Transfer = $Transfer
+    $s.Transfer = $Transfer; $s.Workers = $Workers
     $s.Roots = [bool[]]@($Plan.Items | ForEach-Object { [bool]$_.Root })
     if ($null -ne $Before) { $s.Before = $Before }
     $s.Start([string[]]@($Plan.Items | ForEach-Object Source), [string[]]@($Plan.Items | ForEach-Object Target), [bool[]]@($Plan.Items | ForEach-Object IsDir))
@@ -2943,7 +3081,7 @@ function Start-Copy([string]$Mode) {
     # New files in full. A file that is replaced reuses the room of the old one, so only what it grows by counts.
     $need = $c.NewBytes + $(switch ($Mode) { 'overwrite' { $c.DiffGrow } 'both' { $c.DiffBytes } 'newer' { $c.NewerGrow } default { 0 } })
     if ($free -ge 0 -and $need -gt $free) { Stop-Work 'failed' ("Not enough room at the destination: {0} needed, {1} free. Nothing was copied." -f (Get-Size $need),(Get-Size $free)); return }
-    $how = Select-Threads $S.Sides; $ui.Hint.Text = $how.Why
+    $how = Select-Threads $S.Sides; $ui.Hint.Text = $how.Why; $S.Workers = [Math]::Min(4, $how.Count)
     $S.Steps = @(Get-Steps $S.Plan $S.WasCut); $S.StepNo = 0
     $S.Jobs = @(foreach ($step in $S.Steps) {
         $jobs = @(Get-Jobs $step.Plan $Mode ($count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage) $how.Count $how.Network $S.Dst $S.Resume $S.Transfer.ExactTime)
@@ -3030,11 +3168,20 @@ function Read-Log {
         try { $S.Log = New-Object IO.StreamReader ([IO.File]::Open($S.LogPath,'Open','Read','ReadWrite,Delete')), ([Text.Encoding]::Unicode) } catch { return }
     }
     $text = $S.Tail + $S.Log.ReadToEnd(); if (-not $text) { return }
+    if (-not $text.Contains('(0x')) {
+        $last = $text.LastIndexOf("`n")
+        if ($last -lt 0) { $S.Tail = $text; return }
+        $S.Tail = $text.Substring($last + 1)
+        # With many small files this can be megabytes per tick. Only the newest name is shown.
+        $start = [Math]::Max(0, $last - 8192)
+        $lines = $text.Substring($start, $last - $start) -split "\r?\n"
+        for ($n = $lines.Count - 1; $n -ge 0; $n--) {
+            if ($lines[$n] -match '\t\s*\d+\t(.+?)\s*$') { $S.Name = $Matches[1]; break }
+        }
+        return
+    }
     $lines = $text -split "\r?\n"; $S.Tail = $lines[-1]
-    # With many small files this is thousands of lines per tick. Only the newest name is ever shown, so without an error
-    # in this piece the last few lines are enough.
-    $n = if ($text.Contains('(0x')) { 0 } else { [Math]::Max(0, $lines.Count - 51) }
-    for (; $n -lt $lines.Count - 1; $n++) {
+    for ($n = 0; $n -lt $lines.Count - 1; $n++) {
         $l = $lines[$n]
         if ($l -match '\(0x[0-9A-Fa-f]{8}\)\s+(.+)$') { if ($S.Errors.Count -lt 200) { $why = if ($n + 1 -lt $lines.Count) { $lines[$n+1].Trim() } else { '' }; $S.Errors[$Matches[1].Trim()] = $why } }
         elseif ($l -match '\t\s*\d+\t(.+?)\s*$') { $S.Name = $Matches[1] }
@@ -3099,9 +3246,8 @@ function Update-Connection {
     } else { Complete-Job $S.PendingExit }
 }
 function Test-Quick {
-    # Most folders are looked through at once. Waiting that moment here saves a move of many small folders a tick for each.
-    for ($n = 0; $n -lt 10 -and -not $S.Scan.Done; $n++) { Start-Sleep -Milliseconds 5 }
-    $S.Scan.Done
+    # Most folders are looked through at once. Waiting on the completion event saves a move of many small folders a tick for each.
+    $S.Scan.WaitDone(50)
 }
 function Get-StepName { $i = $S.Steps[$S.StepNo].Plan.Items; if ($S.Steps.Count -gt 1 -and $i.Count -eq 1) { "`"$($i[0].Leaf)`"" } else { '' } }
 function Start-Check {
@@ -3113,7 +3259,7 @@ function Start-Check {
     if ($S.Transfer.Verify) { $ui.Head.Text = 'Verifying file contents with SHA-256...' }
     if ($S.Mode -eq 'both') { $ui.Head.Text = 'Saving numbered copies and checking files...'; $S.Clock.Start() }
     $ui.Right.Text = ''
-    $S.Scan = New-Scan $plan $S.Fresh $S.Dst $false $S.Transfer
+    $S.Scan = New-Scan $plan $S.Fresh $S.Dst $false $S.Transfer ([Math]::Max(1, [int]$S.Workers))
     if (Test-Quick) { Complete-Check } else { Set-Phase 'check' }
 }
 function Complete-Check {
@@ -3162,7 +3308,7 @@ function Start-Clear {
     $ui.Head.Text = if ($name) { "Removing $name from the old place..." } else { 'Removing the originals...' }; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
     foreach ($i in $plan.Items) { $i.State = 'part' }      # until it is known that all of it is gone
     if ($S.Plan.Nested) { $plan = @{ Items=@(Get-OuterItems $plan) } }
-    $S.Scan = New-Scan $plan $null $S.Dst $true $S.Transfer
+    $S.Scan = New-Scan $plan $null $S.Dst $true $S.Transfer ([Math]::Max(1, [int]$S.Workers))
     if (Test-Quick) { Complete-Clear } else { Set-Phase 'clear' }
 }
 function Complete-Clear {

@@ -167,7 +167,7 @@ try {
     New-File "$work\collision\dst\Set\a.txt" 'kept' $base
     New-File "$work\collision\src\Set\b.txt" 'new' $base
     $r = Invoke-Window @("$work\collision\src\Set") "$work\collision\dst"
-    Assert 'default move: a size and timestamp collision blocks removal for the whole folder' ($r.outcome -eq 'problems' -and $r.details -match 'SHA-256 mismatch' -and (Get-Files "$work\collision\src\Set").Count -eq 2 -and [IO.File]::ReadAllText("$work\collision\dst\Set\a.txt") -eq 'kept') "$($r.note) $($r.details)"
+    Assert 'default move: a size and timestamp collision blocks removal for the whole folder' ($r.outcome -eq 'problems' -and $r.details -match 'Content mismatch|SHA-256 mismatch' -and (Get-Files "$work\collision\src\Set").Count -eq 2 -and [IO.File]::ReadAllText("$work\collision\dst\Set\a.txt") -eq 'kept') "$($r.note) $($r.details)"
 
     # Refused: nothing happens to the originals.
     New-File "$work\w4\src\Set\a.txt" 'AAAA' $base
