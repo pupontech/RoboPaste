@@ -102,13 +102,14 @@ try {
     Assert 'same folder by another path: it says so' (@($scan.NotRemoved | Where-Object { $_ -like '*same folder as the destination*' }).Count -ge 1) (@($scan.NotRemoved) -join '; ')
     $scan = Wait-Scan (New-Scan (Get-Plan @("$real\loose.txt") $alias) $null $false $true)
     Assert 'same folder by another path, loose file: nothing is removed' ($scan.Removed -eq 0 -and [IO.File]::Exists("$real\loose.txt"))
-    & subst.exe B: /d 2>$null | Out-Null
-    if (-not (Test-Path 'B:\')) {
+    Assert 'a selected junction cannot be renamed or traversed' ([bool](Get-Plan @($alias) "$work\m1\dst").Error)
+    if ([IO.DriveInfo]::GetDrives().Name -notcontains 'B:\' -and -not (subst.exe | Where-Object { $_ -like 'B:*' })) {
         & subst.exe B: $real | Out-Null
+        if ($LASTEXITCODE) { throw 'Could not create the test drive' }
         try {
             $scan = Wait-Scan (New-Scan (Get-Plan @("$real\Set") 'B:\') $null $false $true)
             Assert 'same folder through a subst drive: nothing is removed' ($scan.Removed -eq 0 -and (Get-Files "$real\Set").Count -eq 2) "$($scan.Removed)"
-        } finally { & subst.exe B: /d | Out-Null }
+        } finally { if (subst.exe | Where-Object { $_ -eq "B:\: => $real" }) { & subst.exe B: /d | Out-Null } }
     } else { 'SKIP  subst test: drive B: is in use' }
     [IO.Directory]::Delete($alias)      # the junction only
 
@@ -148,10 +149,25 @@ try {
     $r = Invoke-Window @("$work\w2\src\Set") "$work\w2\dst" 'overwrite'
     Assert 'window, merge replacing: the last original is moved and the folder is gone' ($r.outcome -eq 'ok' -and $r.removed -eq 1 -and -not (Test-Path "$work\w2\src\Set") -and [IO.File]::ReadAllText("$work\w2\dst\Set\clash.txt") -eq 'MINE-NEWER' -and (Get-Files "$work\w2\dst\Set").Count -eq 4) "$($r.outcome) | $($r.removed) | $($r.note)"
 
+    New-File "$work\mixed\src\free.txt" 'new' $base
+    New-File "$work\mixed\src\busy.txt" 'newer' $base
+    New-File "$work\mixed\dst\busy.txt" 'old' $base
+    $mixed = @("$work\mixed\src\free.txt", "$work\mixed\src\busy.txt")
+    $r = Invoke-Window $mixed "$work\mixed\dst"
+    Assert 'a mixed selection waits for approval before renaming anything' ($r.outcome -eq 'ask' -and [IO.File]::Exists($mixed[0]) -and ![IO.File]::Exists("$work\mixed\dst\free.txt")) $r.note
+    $r = Invoke-Window $mixed "$work\mixed\dst" 'overwrite'
+    Assert 'mixed move renames the free item and copies only the conflict' ($r.outcome -eq 'ok' -and $r.renamed -eq 1 -and $r.total -eq 5 -and $r.removed -eq 1 -and [IO.File]::Exists("$work\mixed\dst\free.txt")) $r.note
+
     # Without Cut the same paste is a copy.
     New-File "$work\w3\src\Set\a.txt" 'AAAA' $base; [void][IO.Directory]::CreateDirectory("$work\w3\dst")
     $r = Invoke-Window @("$work\w3\src\Set") "$work\w3\dst" -NoCut
     Assert 'window, copy: the original stays' ($r.outcome -eq 'ok' -and $r.head -eq 'Copy finished' -and $r.removed -eq 0 -and $r.renamed -eq 0 -and [IO.File]::Exists("$work\w3\src\Set\a.txt") -and [IO.File]::Exists("$work\w3\dst\Set\a.txt")) "$($r.outcome) | $($r.head)"
+
+    New-File "$work\collision\src\Set\a.txt" 'mine' $base
+    New-File "$work\collision\dst\Set\a.txt" 'kept' $base
+    New-File "$work\collision\src\Set\b.txt" 'new' $base
+    $r = Invoke-Window @("$work\collision\src\Set") "$work\collision\dst"
+    Assert 'default move: a size and timestamp collision blocks removal for the whole folder' ($r.outcome -eq 'problems' -and $r.details -match 'SHA-256 mismatch' -and (Get-Files "$work\collision\src\Set").Count -eq 2 -and [IO.File]::ReadAllText("$work\collision\dst\Set\a.txt") -eq 'kept') "$($r.note) $($r.details)"
 
     # Refused: nothing happens to the originals.
     New-File "$work\w4\src\Set\a.txt" 'AAAA' $base
@@ -190,6 +206,11 @@ try {
     $r = Invoke-Window @($from | Select-Object -Skip 1) "$work\s3\dst" 'overwrite'
     Assert 'cancelled, then the rest pasted again: everything is moved' ($r.outcome -eq 'ok' -and @(Get-ChildItem "$work\s3\src").Count -eq 0 -and (Get-Files "$work\s3\dst").Count -eq 7) "$($r.outcome) | $($r.note)"
 
+    $from = New-Set 'foreign'
+    $edit = '    if ($S.StepNo -eq 1) { [IO.File]::WriteAllText((Join-Path $S.Dest "A\1.txt"), "new edit"); [IO.File]::WriteAllText((Join-Path $S.Dest "C\1.txt"), "other program"); Stop-Copy; return }'
+    $r = Invoke-Window $from "$work\foreign\dst" -Script (New-Early 'foreign' '    $S.JobNo++; $S.Tail = ''''' $edit)
+    Assert 'cancel leaves a finished edit and a file created before its job began alone' ($r.outcome -eq 'stopped' -and [IO.File]::ReadAllText("$work\foreign\dst\A\1.txt") -eq 'new edit' -and [IO.File]::ReadAllText("$work\foreign\dst\C\1.txt") -eq 'other program') $r.note
+
     foreach ($at in 'check','clear') {
         $from = New-Set "s4$at"; $what = if ($at -eq 'check') { 'Complete-Check' } else { 'Complete-Clear' }
         $r = Invoke-Window $from "$work\s4$at\dst" -Script (New-Early "s4$at" "function $what {" "    if (`$S.StepNo -eq 1) { `$S.Phase = '$at'; Stop-Copy; return }")
@@ -202,21 +223,29 @@ try {
     try { $r = Invoke-Window $from "$work\s5\dst" 'skip' } finally { $lock.Dispose() }
     Assert 'keep existing, a problem in another folder: the kept original and that folder stay, the rest is moved' ($r.outcome -eq 'problems' -and [IO.File]::ReadAllText("$work\s5\src\A\1.txt") -eq 'A-one' -and [IO.File]::ReadAllText("$work\s5\dst\A\1.txt") -eq 'THEIRS' -and (Get-Files "$work\s5\src\B").Count -eq 2 -and -not (Test-Path "$work\s5\src\C")) "$($r.outcome) | $($r.note) | $($r.details)"
 
+    Assert 'a partially moved folder is not listed as fully moved' ($r.details -match '(?s)some originals are still in the old place:\s+A\s') $r.details
+
     # A folder and something inside it, as in search results: both have to be copied before anything goes.
+    New-File "$work\nested\src\A\sub\x" 'abc' $base
+    [void][IO.Directory]::CreateDirectory("$work\nested\dst")
+    $r = Invoke-Window @("$work\nested\src\A", "$work\nested\src\A\sub") "$work\nested\dst"
+    Assert 'nested move to free names checks both copies before clearing once' ($r.outcome -eq 'ok' -and $r.renamed -eq 0 -and $r.removed -eq 1 -and [IO.File]::Exists("$work\nested\dst\A\sub\x") -and [IO.File]::Exists("$work\nested\dst\sub\x")) "$($r.note) $($r.details)"
     $from = New-Set 's6'; [void][IO.Directory]::CreateDirectory("$work\s6\dst\sub"); $r = Invoke-Window @("$work\s6\src\A", "$work\s6\src\A\sub") "$work\s6\dst"
     Assert 'a folder and one inside it: both arrive' ([IO.File]::Exists("$work\s6\dst\A\sub\2.txt") -and [IO.File]::Exists("$work\s6\dst\sub\2.txt")) "$($r.outcome) | $($r.note) | $($r.details)"
 
     # What is left on the clipboard after a move that ended early. With a stand-in: the real clipboard belongs to the user.
     Add-Type -AssemblyName System.Windows.Forms
-    Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition 'using System.Windows.Forms; public static class FakeClip { public static IDataObject Now; public static IDataObject GetDataObject() { return Now; } public static void SetDataObject(object d, bool k) { Now = (IDataObject)d; } public static void Clear() { Now = null; } }'
+    Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition 'using System.Windows.Forms; public static class FakeClip { public static IDataObject Now; public static uint GetClipboardSequenceNumber() { return 42; } public static void SetDataObject(object d, bool k) { Now = (IDataObject)d; } public static void Clear() { Now = null; } }'
     $m = [regex]::Match($text, '(?s)function Clear-CutClipboard \{.*?\n\}\r?\nfunction Update-CutClipboard \{.*?\n\}'); if (-not $m.Success) { throw 'The clipboard functions were not found' }
-    . ([scriptblock]::Create($m.Value.Replace('[Windows.Forms.Clipboard]', '[FakeClip]')))
+    . ([scriptblock]::Create($m.Value.Replace('[Windows.Forms.Clipboard]', '[FakeClip]').Replace('[RoboPaste.Native]', '[FakeClip]')))
     $here = "$work\s6\src\B", "$work\s6\src\C"
-    $S = @{ ClipFirst='X:\gone'; All=@([pscustomobject]@{ State='moved'; Source='X:\gone' }) + @($here | ForEach-Object { [pscustomobject]@{ State=''; Source=$_ } }) }
+    $S = @{ ClipSequence=42; All=@([pscustomobject]@{ State='moved'; Source='X:\gone' }) + @($here | ForEach-Object { [pscustomobject]@{ State=''; Source=$_ } }) }
     $d = New-Object Windows.Forms.DataObject; $d.SetData('FileDrop', [string[]](@('X:\gone') + $here)); [FakeClip]::Now = $d; Update-CutClipboard
     Assert 'clipboard: only what is left, and still cut' ((@([FakeClip]::Now.GetData('FileDrop')) -join '|') -eq ($here -join '|') -and [FakeClip]::Now.GetData('Preferred DropEffect').ReadByte() -eq 2)
-    $d = New-Object Windows.Forms.DataObject; $d.SetData('FileDrop', [string[]]'X:\other'); [FakeClip]::Now = $d; $S.ClipFirst = 'X:\gone'; Update-CutClipboard
-    Assert 'clipboard: something copied in the meantime is left alone' ("$(@([FakeClip]::Now.GetData('FileDrop')))" -eq 'X:\other')
+    $d = New-Object Windows.Forms.DataObject; $d.SetData('FileDrop', [string[]]@('X:\gone','X:\other')); [FakeClip]::Now = $d
+    $S.ClipSequence = 41; Update-CutClipboard
+    $S.ClipSequence = 41; Clear-CutClipboard
+    Assert 'clipboard: a newer selection sharing its first path is left alone' ([object]::ReferenceEquals($d, [FakeClip]::Now))
 
     if ($far) {
         # Another drive: copied by robocopy, checked, then removed.

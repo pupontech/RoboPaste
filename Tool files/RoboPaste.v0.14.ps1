@@ -9,12 +9,9 @@ RoboPaste - a TeraCopy-style copy window on top of Windows' own robocopy.
 RULES
   - Goes online for one thing: asking GitHub for the latest release, once a week when a window opens (can be switched
     off) or on a click. Sends nothing about the PC or the user. An update is only installed after a click.
-  - Robocopy only ever copies. Never /MIR, /PURGE, /MOV or /MOVE. This script deletes in two cases only:
-    1. After Cancel, the unfinished files this same copy had just created (they already show their full size,
-       so they would look complete).
-    2. After Cut (Ctrl+X): the originals, one cut folder at a time, and only once the copy of that folder has finished
-       without a problem and the check afterwards found every file in it. Each original is compared with its copy once more right before it goes, and
-       stays when the two differ or when both paths turn out to lead to the same folder.
+  - Robocopy only ever copies. Never /MIR, /PURGE, /MOV or /MOVE. Only remove originals after Cut (Ctrl+X),
+    one folder at a time, after a successful copy and check. Compare contents again before removal.
+    Cancel leaves destination files alone because another program may have created or edited them.
   - A file that already exists and differs is never overwritten without asking first.
   - The Ctrl+V helper has no keyboard hook. It holds the hotkey Ctrl+V only while File Explorer or the desktop is in
     front and files are on the clipboard, so it never sees any other key. In doubt Windows does the paste.
@@ -24,6 +21,7 @@ RULES
 #>
 param(
     [string]$Dest,            # destination folder; sources come from the clipboard
+    [uint32]$ClipboardSequence, # selection the Ctrl+V helper offered
     [string]$ListFile,        # sources from a UTF-8 text file, one path per line, instead of the clipboard
     [ValidateSet('ask','overwrite','newer','skip','both')][string]$OnConflict = 'ask',
     [switch]$Verify,
@@ -52,7 +50,7 @@ function Show-StartError($Err) {
 # Any error that stops the script ends up here. Tests get the plain error instead of a box.
 trap { if ($LibOnly -or $ResultFile) { break }; Show-StartError $_; exit 1 }
 
-$ScriptVersion = 'v0.13'
+$ScriptVersion = 'v0.14'
 $Threads = 8                  # files at once; 1 when either side is a hard drive or a USB stick / SD card
 $BigFileAverage = 8MB         # average file size from which unbuffered copying (/J) is used
 $AppDir = if ($env:ROBOPASTE_APPDIR) { $env:ROBOPASTE_APPDIR } else { Join-Path $env:LOCALAPPDATA 'RIT-RoboPaste' }   # the variable is for tests
@@ -78,6 +76,7 @@ namespace RoboPaste {
   public class Transfer {
     public string Mode;
     public bool Verify;
+    public bool Moving;
     public bool LocalResume;
     public bool ExactTime;     // every side keeps 100 ns file times (NTFS, ReFS); exFAT rounds to 10 ms, FAT to 2 s
     public readonly Dictionary<string,List<ResumeFile>> Candidates = new Dictionary<string,List<ResumeFile>>(StringComparer.OrdinalIgnoreCase);
@@ -164,7 +163,7 @@ namespace RoboPaste {
         using (var output = new FileStream(f.Target, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) {
           Info a, b;
           if (!GetFileInformationByHandle(input.SafeFileHandle, out a) || !GetFileInformationByHandle(output.SafeFileHandle, out b) ||
-              b.Links != 1 || ((a.Attr | b.Attr) & ~0xA6u) != 0 || a.Time != f.SourceTime || b.Time != f.TargetTime ||
+              b.Links != 1 || ((a.Attr | b.Attr) & ~0x20A6u) != 0 || a.Time != f.SourceTime || b.Time != f.TargetTime ||
               input.Length != f.Length || output.Length != f.TargetLength) return;
           long matched = 0;
           while (input.Position < input.Length) {
@@ -206,7 +205,8 @@ namespace RoboPaste {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr FindFirstFileExW(string p, int level, out FindData d, int op, IntPtr filter, int flags);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool FindNextFileW(IntPtr h, out FindData d);
     [DllImport("kernel32.dll")] static extern bool FindClose(IntPtr h);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool DeleteFileW(string p);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetFileInformationByHandle(
+      Microsoft.Win32.SafeHandles.SafeFileHandle h, int kind, ref int value, uint size);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool RemoveDirectoryW(string p);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint GetFileAttributesW(string p);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool SetFileAttributesW(string p, uint a);
@@ -222,6 +222,7 @@ namespace RoboPaste {
     public long Checked;
     public volatile string Current;
     public readonly Dictionary<string,string> Failed = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+    public readonly Dictionary<string,string> Partials = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
     public readonly List<string> Problems = new List<string>();
     public bool Dst;                                                  // set before Start: robocopy gets /DST too
     public string Fatal;
@@ -231,31 +232,31 @@ namespace RoboPaste {
     public readonly List<string> DestUnreadable = new List<string>(); // destination side only: what is there is unknown, not empty
     public readonly List<string> Clashes = new List<string>();        // folder against file of the same name; in no other list or count
     public readonly HashSet<string> Fresh = new HashSet<string>(StringComparer.OrdinalIgnoreCase);  // was not there before
-    public HashSet<string> Before;                                    // set after Cancel: Fresh of the first look
+    public HashSet<string> Before;                                    // paths absent at the first look
     public readonly List<string> Unfinished = new List<string>();     // in Before, there now, and not equal to the source
     // A move (Cut): set Remove before Start, and only after a copy that was checked. Every source file that has an
     // equal file at the destination is deleted, then every source folder that is empty by then.
     public bool Remove;
     public long Removed, Stayed;                                      // Stayed: should have gone, but could not be removed
     public readonly List<string> NotRemoved = new List<string>();
-    public long[] ItemDiff, ItemNewer;                                // DiffFiles and NewerFiles of each item by itself
+    public long[] ItemNewFiles, ItemNewBytes;                         // subtract items renamed after the conflict prompt
     string probeS, probeD; bool probeOk;
     string[] src, dst; bool[] isDir;
     public bool[] Roots;      // whole drives; a mapped one is a share path by now and no longer looks like "X:\"
     string itemRoot;
 
     public void Start(string[] s, string[] d, bool[] dir) {
-      src = s; dst = d; isDir = dir; ItemDiff = new long[s.Length]; ItemNewer = new long[s.Length];
+      src = s; dst = d; isDir = dir; ItemNewFiles = new long[s.Length]; ItemNewBytes = new long[s.Length];
       Thread t = new Thread(Run); t.IsBackground = true; t.Start();
     }
     void Run() {
       try {
         for (int i = 0; i < src.Length && !Cancel; i++) {
           itemRoot = src[i];
-          long diff = DiffFiles, newer = NewerFiles;
+          long files = NewFiles, bytes = NewBytes;
           if (isDir[i]) Walk(src[i], dst[i], true, src[i].TrimEnd('\\').Length == 2 || (Roots != null && i < Roots.Length && Roots[i]), false);
           else One(src[i], dst[i]);
-          ItemDiff[i] = DiffFiles - diff; ItemNewer[i] = NewerFiles - newer;
+          ItemNewFiles[i] = NewFiles - files; ItemNewBytes[i] = NewBytes - bytes;
         }
       } catch (Exception e) { Fatal = e.Message; }
       Done = true;
@@ -282,15 +283,32 @@ namespace RoboPaste {
     }
     void Left(string what, int err) { Stayed++; if (NotRemoved.Count < 200) NotRemoved.Add(what + "  (Windows error " + err + ")"); }
     // Read-only files and folders are moved by Explorer too. The mark is put back when removing still fails.
-    static int Take(string p, bool dir) {
-      if (dir ? RemoveDirectoryW(p) : DeleteFileW(p)) return 0;
+    static int TakeDirectory(string p) {
+      if (RemoveDirectoryW(p)) return 0;
       int err = Marshal.GetLastWin32Error(); uint a = GetFileAttributesW(p);
       if (err != 5 || a == None || (a & 1) == 0 || !SetFileAttributesW(p, (a & ~1u) == 0 ? 0x80 : a & ~1u)) return err;
-      if (dir ? RemoveDirectoryW(p) : DeleteFileW(p)) return 0;
+      if (RemoveDirectoryW(p)) return 0;
       err = Marshal.GetLastWin32Error(); SetFileAttributesW(p, a); return err;
     }
-    void Drop(string from) { int err = Take(Long(from), false); if (err == 0) Removed++; else Left(from, err); }
+    // Delete the very file we read. A second path lookup could remove a replacement.
+    void Drop(string from, FileStream input) {
+      string p = Long(from);
+      int delete = 1;
+      if (SetFileInformationByHandle(input.SafeFileHandle, 4, ref delete, 4)) { Removed++; return; }
+      int err = Marshal.GetLastWin32Error();
+      uint a = GetFileAttributesW(p);
+      if (err == 5 && a != None && (a & 1) != 0 && SetFileAttributesW(p, a == 1 ? 0x80 : a & ~1u)) {
+        if (SetFileInformationByHandle(input.SafeFileHandle, 4, ref delete, 4)) { Removed++; return; }
+        err = Marshal.GetLastWin32Error(); SetFileAttributesW(p, a);
+      }
+      Left(from, err);
+    }
     static bool IsLink(FindData f) { return (f.Attr & 0x400) != 0 && (f.Tag == 0xA0000003 || f.Tag == 0xA000000C); }
+    public static bool IsLinkPath(string path) {
+      FindData f; IntPtr h = FindFirstFileW(Long(path), out f);
+      if (h == Bad) return false;
+      FindClose(h); return IsLink(f);
+    }
     static long Size(FindData f) { return ((long)f.SizeHigh << 32) | f.SizeLow; }
     static long Time(FindData f) { return ((long)f.wH << 32) | f.wL; }
 
@@ -311,6 +329,8 @@ namespace RoboPaste {
     // unknown: a folder above d could not be listed, so nothing under it may be called new.
     void Walk(string s, string d, bool look, bool root, bool unknown) {
       if (Cancel) return;
+      if (s == itemRoot && !root && IsLinkPath(s)) { Links++; return; }
+      if (s == itemRoot && IsLinkPath(d)) { Clashes.Add(d + " (destination link or junction)"); return; }
       List<FindData> a = new List<FindData>(); int err;
       if (!List(s, a, out err)) { Unreadable.Add(s + "  (Windows error " + err + ")"); }
       Dictionary<string, FindData> there = null;
@@ -328,6 +348,7 @@ namespace RoboPaste {
         FindData o = new FindData(); bool has = there != null && there.TryGetValue(f.Name, out o);
         if ((f.Attr & 0x10) != 0) {
           if (root && (f.Name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase) || f.Name.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase))) continue;
+          if (has && IsLink(o)) { Clashes.Add(Join(d, f.Name) + " (destination link or junction)"); continue; }
           if (has && (o.Attr & 0x10) == 0) { Clashes.Add(Join(d, f.Name) + "  (a file is in the way of this folder)"); continue; }
           Walk(Join(s, f.Name), Join(d, f.Name), has, false, unknown);
         } else Count(f, has, o, Join(d, f.Name), unknown, Join(s, f.Name), take);
@@ -335,7 +356,7 @@ namespace RoboPaste {
       // Only a folder that is empty by now goes: Windows refuses any other (error 145), and that is no fault.
       if (take && !Cancel) {
         if (Transfer != null) Transfer.CheckMappings();
-        err = Take(Long(s), true); if (err != 0 && err != 145) Left(s, err);
+        err = TakeDirectory(Long(s)); if (err != 0 && err != 145) Left(s, err);
       }
     }
     void One(string s, string d) {
@@ -352,11 +373,13 @@ namespace RoboPaste {
     // Open with extended paths just like the directory walk. Do not read through
     // a writer while checking a file. Check cancellation between blocks.
     byte[] block;
-    byte[] Digest(string path) {
-      var h = new Microsoft.Win32.SafeHandles.SafeFileHandle(CreateFileW(Long(path), 0x80000000, 1, IntPtr.Zero, 3, 0x08000000, IntPtr.Zero), true);
+    static FileStream OpenForCheck(string path, bool deleting) {
+      var h = new Microsoft.Win32.SafeHandles.SafeFileHandle(CreateFileW(Long(path), deleting ? 0x80010000u : 0x80000000u, 1, IntPtr.Zero, 3, 0x08000000, IntPtr.Zero), true);
       if (h.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-      using (h)
-      using (var stream = new FileStream(h, FileAccess.Read))
+      try { return new FileStream(h, FileAccess.Read); }
+      catch { h.Dispose(); throw; }
+    }
+    byte[] Digest(FileStream stream) {
       using (var sha = SHA256.Create()) {
         if (block == null) block = new byte[1024 * 1024];
         int n;
@@ -365,10 +388,20 @@ namespace RoboPaste {
         return sha.Hash;
       }
     }
-    bool VerifyPair(string from, string where) {
+    bool VerifyPair(string from, string where, bool deleting) {
       Current = where;
       try {
-        if (BitConverter.ToString(Digest(from)) == BitConverter.ToString(Digest(where)) && !Cancel) { Checked++; return true; }
+        using (var input = OpenForCheck(from, deleting))
+        using (var output = OpenForCheck(where, false)) {
+          if (BitConverter.ToString(Digest(input)) == BitConverter.ToString(Digest(output)) && !Cancel) {
+            Checked++;
+            if (deleting) {
+              if (Transfer != null) Transfer.CheckMappings();
+              if (!Cancel) Drop(from, input);
+            }
+            return true;
+          }
+        }
         if (!Cancel) Problems.Add("SHA-256 mismatch: " + where);
       } catch (Exception e) { Problems.Add("Cannot verify " + where + " (" + e.Message + ")"); }
       return false;
@@ -421,14 +454,13 @@ namespace RoboPaste {
       if (Transfer != null && Transfer.ExactTime) sameTime = off == 0;
       if (IsLink(o) || (o.Attr & 0x10) != 0) { Clashes.Add(where + " (not a regular file)"); return; }
       if (Size(o) == z && sameTime) {
-        if (checking && Transfer.Verify && !VerifyPair(from, where)) {
-          Failed[original] = from; Transfer.Repair.Add(original); DiffFiles++; return;
+        // Robocopy can skip an unrelated file of the same size and date. Check such
+        // pairs before clearing the step, and never discard an original on metadata alone.
+        if ((take || (checking && (Transfer.Verify || (Transfer.Moving && !ours)))) &&
+            !VerifyPair(from, where, take)) {
+          Failed[original] = from; if (Transfer != null) Transfer.Repair.Add(original); DiffFiles++; return;
         }
         SameFiles++;
-        if (take && !Cancel) {
-          if (Transfer != null) Transfer.CheckMappings();
-          Drop(from);
-        }
         return;
       }
       if (checking) Failed[original] = from;
@@ -440,7 +472,11 @@ namespace RoboPaste {
           files.Add(new ResumeFile { Source=from, Target=where, Length=z, TargetLength=Size(o), SourceTime=Time(f), TargetTime=Time(o) });
         }
       }
-      if (ours) Unfinished.Add(where);
+      if (ours) {
+        Unfinished.Add(where);
+        // Robocopy stamps an in-flight partial file as 1980-01-01 (UTC or local on FAT/exFAT).
+        if (checking && !Remove && Math.Abs(Time(o) - 119600064000000000L) <= 504000000000L) Partials[original] = from;
+      }
       long grow = Math.Max(0, z - Size(o));
       DiffFiles++; DiffBytes += z; DiffGrow += grow; if (Differs.Count < 200) Differs.Add(where);
       // Same rule as robocopy /XO /XC: newer only when the time is not equal and later.
@@ -512,14 +548,14 @@ namespace RoboPaste {
       var b = new System.Text.StringBuilder(1024);
       if (GetDriveTypeW(root) == 4) {
         int size = b.Capacity;
-        return WNetGetConnectionW(root.Substring(0, 2), b, ref size) == 0 ? b.ToString().TrimEnd('\\').ToUpperInvariant() : null;
+        return WNetGetConnectionW(root.Substring(0, 2), b, ref size) == 0 ? b.ToString().TrimEnd('\\') : null;
       }
       if (!GetVolumePathNameW(path, b, b.Capacity)) return null;
       var vol = new System.Text.StringBuilder(128);
       return GetVolumeNameForVolumeMountPointW(b.ToString(), vol, vol.Capacity) ? vol.ToString() : null;
     }
     public static string Resource(string identity) {
-      if (!identity.StartsWith(@"\\?\Volume", StringComparison.OrdinalIgnoreCase)) return identity;
+      if (!identity.StartsWith(@"\\?\Volume", StringComparison.OrdinalIgnoreCase)) return Path.GetPathRoot(identity);
       IntPtr h = CreateFileW(identity.TrimEnd('\\'), 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
       if (h == new IntPtr(-1)) return identity;
       try {
@@ -624,13 +660,8 @@ namespace RoboPaste {
     }
   }
   public static class Native {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool DeleteFileW(string p);
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
     static string Long(string p) { return p.StartsWith(@"\\") ? @"\\?\UNC\" + p.Substring(2) : @"\\?\" + p; }
-    public static bool DeleteFile(string p) {
-      string q = Long(p);
-      for (int i = 0; i < 10; i++) { if (DeleteFileW(q)) return true; Thread.Sleep(200); }
-      return false;
-    }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool MoveFileExW(string from, string to, uint flags);
     // Cut and paste on one drive: a rename, nothing is copied. Fails (and changes nothing) when the name is taken at
     // the destination or when that is another drive; no flags, so Windows never copies or replaces here.
@@ -806,7 +837,7 @@ namespace RoboPaste {
         string[] all = new string[DragQueryFileW(h, 0xFFFFFFFF, null, 0)];
         for (uint i = 0; i < all.Length; i++) { uint n = DragQueryFileW(h, i, null, 0) + 1; System.Text.StringBuilder b = new System.Text.StringBuilder((int)n); DragQueryFileW(h, i, b, n); all[i] = b.ToString(); }
         IntPtr e = GetClipboardData(RegisterClipboardFormatW("Preferred DropEffect"));
-        if (e != IntPtr.Zero) { IntPtr p = GlobalLock(e); if (p != IntPtr.Zero) { cut = (Marshal.ReadByte(p) & 2) != 0; GlobalUnlock(e); } }
+        if (e != IntPtr.Zero) { IntPtr p = GlobalLock(e); if (p != IntPtr.Zero) { cut = Marshal.ReadByte(p) == 2; GlobalUnlock(e); } }
         return all;
       } finally { CloseClipboard(); }
     }
@@ -899,6 +930,7 @@ function Get-Plan([string[]]$Sources, [string]$Destination) {
         $dir = [IO.Directory]::Exists($s)
         if (-not $dir -and -not [IO.File]::Exists($s)) { $plan.Error = "This is no longer there, or cannot be opened: $s"; return $plan }
         $root = $s -match '^[A-Za-z]:\\$'
+        if (-not $root -and [RoboPaste.Scan]::IsLinkPath($s)) { $plan.Error = "Select the original item instead of a link or junction: $s"; return $plan }
         $leaf = if ($root) { 'Drive ' + $s.Substring(0,1) } else { [IO.Path]::GetFileName($s) }
         if (-not $leaf) { $plan.Error = "Open the shared folder and pick what is inside it: $s"; return $plan }
         $target = [IO.Path]::Combine($to, $leaf)
@@ -909,7 +941,7 @@ function Get-Plan([string[]]$Sources, [string]$Destination) {
         if ($dir -and [IO.File]::Exists($target)) { $plan.Error = "The destination already has a FILE called `"$leaf`", so the folder cannot be copied there."; return $plan }
         if (-not $dir -and [IO.Directory]::Exists($target)) { $plan.Error = "The destination already has a FOLDER called `"$leaf`", so the file cannot be copied there."; return $plan }
         $seen[$leaf.ToLowerInvariant()] = 1
-        [void]$items.Add([pscustomobject]@{ Source=$s; Target=$target; IsDir=$dir; Root=$root; Leaf=$leaf; Keep=0L; State='' })
+        [void]$items.Add([pscustomobject]@{ Source=$s; Target=$target; IsDir=$dir; Root=$root; Leaf=$leaf; State='' })
     }
     if ($items.Count -eq 0) { $plan.Error = 'Nothing to copy. Select files or folders in Explorer, press Ctrl+C, then try again.' }
     $plan.Items = $items.ToArray()
@@ -951,6 +983,8 @@ function Get-Jobs($Plan, [string]$Mode, [bool]$Unbuffered, [int]$Count = $Thread
         if ($i.Root) { $extra = ' /XD "' + $i.Source + 'System Volume Information" "' + $i.Source + '$RECYCLE.BIN"' }
         (ConvertTo-Arg $i.Source) + ' ' + (ConvertTo-Arg $i.Target) + " /E $sw$extra"
     }
+    # A loose file's parent may be a hidden drive root. Never apply its attributes to the paste folder.
+    $sw = $sw.Replace('/DCOPY:DAT', '/NODCOPY')
     foreach ($g in @($Plan.Items | Where-Object { -not $_.IsDir } | Group-Object { [IO.Path]::GetDirectoryName($_.Source) })) {
         $head = (ConvertTo-Arg $g.Name) + ' ' + (ConvertTo-Arg $Plan.Dest); $names = ''
         foreach ($i in $g.Group) {
@@ -962,16 +996,20 @@ function Get-Jobs($Plan, [string]$Mode, [bool]$Unbuffered, [int]$Count = $Thread
     }
 }
 
-function Get-Steps($Plan, [bool]$Cut) {
-    # What is copied, checked and (after Cut) removed together. A copy is one step. A move takes every folder by itself, so
-    # that a finished one is really moved when the rest is cancelled; the loose files are the last step.
-    $sets = New-Object Collections.ArrayList
+function Get-OuterItems($Plan) {
+    # Search results can hold a folder and something inside it. The outer folder covers both during removal.
     $dirs = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($i in $Plan.Items) { if ($i.IsDir) { [void]$dirs.Add($i.Source) } }
-    # Search results can hold a folder and something inside it. Removing the one would take the other away before it is copied.
-    $nested = $false
-    foreach ($i in $Plan.Items) { $up = [IO.Path]::GetDirectoryName($i.Source); while ($up -and -not $nested) { $nested = $dirs.Contains($up); $up = [IO.Path]::GetDirectoryName($up) } }
-    if (-not $Cut -or $nested) { [void]$sets.Add($Plan.Items) } else {
+    foreach ($i in $Plan.Items) {
+        $up = [IO.Path]::GetDirectoryName($i.Source)
+        while ($up -and -not $dirs.Contains($up)) { $up = [IO.Path]::GetDirectoryName($up) }
+        if (-not $up) { $i }
+    }
+}
+function Get-Steps($Plan, [bool]$Cut) {
+    # What is copied, checked and (after Cut) removed together.
+    $sets = New-Object Collections.ArrayList
+    if (-not $Cut -or $Plan.Nested) { [void]$sets.Add($Plan.Items) } else {
         foreach ($i in $Plan.Items) { if ($i.IsDir) { [void]$sets.Add(@($i)) } }
         $loose = @($Plan.Items | Where-Object { -not $_.IsDir }); if ($loose.Count) { [void]$sets.Add($loose) }
     }
@@ -1811,7 +1849,7 @@ function Set-PasteWatch([bool]$On) {
             $con = Join-Path $env:SystemRoot 'System32\conhost.exe'; $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
             $run = "--headless `"$ps`" -NoProfile -ExecutionPolicy Bypass -STA -File `"$target`" -Watch"
             $key.SetValue('RoboPaste', "`"$con`" $run")
-            Start-Process $con -ArgumentList $run -WorkingDirectory $env:SystemRoot      # it takes the place of one that is running
+            Start-Process $con -ArgumentList $run -WorkingDirectory $env:SystemRoot -ErrorAction Stop
         } else {
             # Only an entry that is ours.
             if ($key -and "$($key.GetValue('RoboPaste'))".IndexOf("`"$target`"", [StringComparison]::OrdinalIgnoreCase) -ge 0) { $key.DeleteValue('RoboPaste', $false) }
@@ -2472,7 +2510,7 @@ if ($Watch) {
     $again.Add_Tick({ $again.Stop(); Update-Hotkey })
     function Send-ToWindows([IntPtr]$To) { try { [void][RoboPaste.Paste]::Send($me, $To) } finally { $again.Stop(); $again.Start() } }
     function Start-Robo {
-        $i = New-Object Diagnostics.ProcessStartInfo (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'), "-NoProfile -ExecutionPolicy Bypass -STA -File `"$ScriptPath`" -Dest `"$($W.Dest)\.`""
+        $i = New-Object Diagnostics.ProcessStartInfo (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'), "-NoProfile -ExecutionPolicy Bypass -STA -File `"$ScriptPath`" -ClipboardSequence $($W.Sequence) -Dest `"$($W.Dest)\.`""
         $i.UseShellExecute = $false; $i.CreateNoWindow = $true
         $p = [Diagnostics.Process]::Start($i); [RoboPaste.Paste]::MayTakeFront($p.Id); $p.Dispose()
     }
@@ -2486,6 +2524,7 @@ if ($Watch) {
         [RoboPaste.Native]::TakeFront($boxHandle, $W.Top)
     }
     function Complete-Question([string]$Choice) {
+        if ($W.Sequence -ne [RoboPaste.Native]::GetClipboardSequenceNumber()) { $box.Hide(); return }
         if ($ui.Keep.IsChecked) { $W.Set.Ask = $false; $W.Set.Choice = $Choice; try { Save-PasteSettings $W.Set } catch { } }
         $box.Hide()
         if ($Choice -eq 'robopaste') { Start-Robo } else { Send-ToWindows $W.Top }
@@ -2497,7 +2536,11 @@ if ($Watch) {
             if ([RoboPaste.Paste]::IsExplorer($top) -and [RoboPaste.Paste]::HasFiles() -and [IO.File]::Exists($ScriptPath)) {
                 $view = [RoboPaste.Paste]::View($top)
                 if ($view -ne [IntPtr]::Zero) { $dest = Get-ViewFolder $top $view }
-                if ($dest) { $files = [RoboPaste.Paste]::Files($me, [ref]$cut) }
+                if ($dest) {
+                    $W.Sequence = [RoboPaste.Native]::GetClipboardSequenceNumber()
+                    $files = [RoboPaste.Paste]::Files($me, [ref]$cut)
+                    if ($W.Sequence -ne [RoboPaste.Native]::GetClipboardSequenceNumber()) { return }
+                }
             }
         } catch { $dest = '' }
         if (-not $dest -or -not $files -or (Test-OwnFolder $files $dest)) { Send-ToWindows $top; return }
@@ -2544,7 +2587,7 @@ if ($Theme -eq 'System') { try { $dark = (Get-ItemProperty 'HKCU:\Software\Micro
 if ($dark) { $d = $win.Resources['Theme.Dark']; foreach ($k in @($d.Keys)) { $win.Resources[$k] = $d[$k] } }
 $S = @{ Phase='setup'; Sources=@(); Dest=''; Plan=$null; Scan=$null; Jobs=@(); JobNo=0; Proc=$null; Log=$null; LogPath=''; Tail=''; Base=0L; Cur=0L
         Total=0L; Mode='overwrite'; Errors=[ordered]@{}; Seen=0L; Clock=$null; Rate=New-Object Collections.Queue; KeepDiff=0L; WasCut=$false; Stopped=$false; Exit=0; Outcome=''
-        Name=''; Fresh=$null; Count=0; CloseAfter=$false; Sides=@(); Dst=$false; Renamed=0; Removed=0L; ClipFirst=''; ClipBusy=$false
+        Name=''; Fresh=$null; Count=0; CloseAfter=$false; Sides=@(); Dst=$false; Renamed=0; Removed=0L; ClipSequence=0; ClipBusy=$false
         All=@(); Steps=@(); StepNo=0; Failed=0; Bad=0L; Shut=0; Links=0L; Kept=0L; Stayed=0L; Fatal=''; List=@(); NotGone=@(); MoveHead='' }
 $transferFile = Join-Path $AppDir 'transfer.json'
 if (-not $ResultFile -or $env:ROBOPASTE_APPDIR) {
@@ -2623,7 +2666,15 @@ function Set-Paste([string]$Mode = '') {
     try {
         $set = Get-PasteSettings; $was = $set.On; $set.On = [bool]$ui.PasteOn.IsChecked
         if ($Mode) { $set.Ask = $Mode -eq 'ask'; if ($Mode -ne 'ask') { $set.Choice = $Mode } }
-        Save-PasteSettings $set; if ($set.On -ne $was) { Set-PasteWatch $set.On }
+        Save-PasteSettings $set
+        if ($set.On -ne $was) {
+            try { Set-PasteWatch $set.On }
+            catch {
+                $set.On = $was; Save-PasteSettings $set
+                if (-not $was) { try { Set-PasteWatch $false } catch { } }
+                throw
+            }
+        }
     } catch { Set-Note "That did not work: $($_.Exception.Message)" 'Danger' }
     Show-Paste
 }
@@ -2718,14 +2769,18 @@ function Get-Clip($data) {
     # Another program can hold the clipboard for a moment. That must not look like an empty one, so try for some seconds.
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
-        $S.WasCut = $false; $S.ClipBusy = $false
+        $S.WasCut = $false; $S.ClipBusy = $false; $S.ClipSequence = 0
         try {
+            $sequence = [RoboPaste.Native]::GetClipboardSequenceNumber()
             $d = if ($data) { $data } else { [Windows.Forms.Clipboard]::GetDataObject() }
             if (-not $d -or -not $d.GetDataPresent('FileDrop')) { return }
             $e = $d.GetData('Preferred DropEffect')
-            if ($e -is [IO.Stream]) { $S.WasCut = ($e.ReadByte() -band 2) -ne 0 }
+            if ($e -is [IO.Stream]) { $S.WasCut = $e.ReadByte() -eq 2 }
             $files = $d.GetData('FileDrop')
-            if ($files) { $S.ClipFirst = "$(@($files)[0])"; return $files }
+            if ($files) {
+                if ($S.WasCut -and -not $data) { $S.ClipSequence = $sequence }
+                return $files
+            }
         } catch { }
         $S.WasCut = $false; $S.ClipBusy = $true
         if ($data -or $clock.Elapsed.TotalSeconds -gt 6) { return }
@@ -2734,27 +2789,27 @@ function Get-Clip($data) {
 }
 function Clear-CutClipboard {
     # After a move the clipboard still names files that are gone. Only when it still holds what this move took.
-    if (-not $S.ClipFirst) { return }
+    if (-not $S.ClipSequence) { return }
     try {
-        $d = [Windows.Forms.Clipboard]::GetDataObject()
-        if ($d -and $d.GetDataPresent('FileDrop') -and "$(@($d.GetData('FileDrop'))[0])" -eq $S.ClipFirst) { [Windows.Forms.Clipboard]::Clear() }
+        if ([RoboPaste.Native]::GetClipboardSequenceNumber() -eq $S.ClipSequence) { [Windows.Forms.Clipboard]::Clear() }
     } catch { }
-    $S.ClipFirst = ''
+    $S.ClipSequence = 0
 }
 function Update-CutClipboard {
     # A move that ended early: the clipboard names items that are gone, so pasting again would be refused. Leave what still has to move.
-    if (-not $S.ClipFirst) { return }
+    if (-not $S.ClipSequence) { return }
     $rest = [string[]]@($S.All | Where-Object { $_.State -ne 'moved' -and ([IO.Directory]::Exists($_.Source) -or [IO.File]::Exists($_.Source)) } | ForEach-Object Source)
     if (-not $rest.Count) { Clear-CutClipboard; return }
     try {
-        $d = [Windows.Forms.Clipboard]::GetDataObject()
-        if ($d -and $d.GetDataPresent('FileDrop') -and "$(@($d.GetData('FileDrop'))[0])" -eq $S.ClipFirst) {
+        if ([RoboPaste.Native]::GetClipboardSequenceNumber() -eq $S.ClipSequence) {
             $n = New-Object Windows.Forms.DataObject; $n.SetData('FileDrop', $rest)
             $n.SetData('Preferred DropEffect', (New-Object IO.MemoryStream (, [BitConverter]::GetBytes(2))))     # 2 = cut
             [Windows.Forms.Clipboard]::SetDataObject($n, $true)
+            $S.ClipSequence = [RoboPaste.Native]::GetClipboardSequenceNumber()
+            return
         }
     } catch { }
-    $S.ClipFirst = ''
+    $S.ClipSequence = 0
 }
 function Get-MoveCount { @($S.All | Where-Object { $_.State -eq 'moved' }).Count }
 function Get-MoveNote {
@@ -2772,11 +2827,17 @@ function Get-MoveList {
     }
     @($parts) -join "`n`n"
 }
-function Move-Whole($Plan) {
+function Move-Whole($Plan, $Scan = $null) {
     # Cut and paste on one drive: Windows only renames, so nothing has to be copied. Only for items whose name is
     # still free at the destination; what is left over is copied, checked and then removed like any other move.
     $rest = New-Object Collections.ArrayList
-    foreach ($i in $Plan.Items) { if ([RoboPaste.Native]::Rename($i.Source, $i.Target)) { $S.Renamed++; $i.State = 'moved' } else { [void]$rest.Add($i) } }
+    for ($n = 0; $n -lt $Plan.Items.Count; $n++) {
+        $i = $Plan.Items[$n]
+        if ([RoboPaste.Native]::Rename($i.Source, $i.Target)) {
+            $S.Renamed++; $i.State = 'moved'
+            if ($Scan) { $Scan.NewFiles -= $Scan.ItemNewFiles[$n]; $Scan.NewBytes -= $Scan.ItemNewBytes[$n] }
+        } else { [void]$rest.Add($i) }
+    }
     $Plan.Items = $rest.ToArray()
 }
 
@@ -2789,6 +2850,7 @@ function Start-Work {
     $S.Dest = $S.Plan.Dest; $S.Errors.Clear(); $S.Stopped=$false; $S.Exit=0; $S.Renamed=0; $S.Removed=0L
     $S.All = @($S.Plan.Items); $S.Steps=@(); $S.StepNo=0; $S.Failed=0; $S.Bad=0L; $S.Shut=0; $S.Links=0L; $S.Kept=0L; $S.Stayed=0L; $S.Fatal=''; $S.List=@(); $S.NotGone=@()
     $S.Transfer = [RoboPaste.Transfer]::new(); $S.Transfer.Verify = [bool]$ui.Verify.IsChecked
+    $S.Transfer.Moving = $S.WasCut
     $S.RetryCount = 0; $S.Verified = 0L; $S.Retrying = $false
     Show-Paths; Set-Details ''
     Set-Note $(if ($S.WasCut) { 'You used Cut: each folder is removed from the old place once all of it has arrived and been checked.' } else { '' })
@@ -2832,8 +2894,13 @@ function Start-QueuedWork {
     catch { Stop-Work 'failed' $_.Exception.Message; return }
     # A mapped drive is its share path by now, so a rename inside one share cannot land on another share.
     if ($S.WasCut) {
-        Move-Whole $S.Plan
-        if ($S.Plan.Items.Count -eq 0) { Clear-CutClipboard; Stop-Work 'ok' "$($S.Renamed) item(s) moved. Same drive, so nothing had to be copied."; return }
+        $S.Plan.Nested = @(Get-OuterItems $S.Plan).Count -lt $S.Plan.Items.Count
+        # If any name is taken, wait for the scan and conflict decision before moving anything.
+        if (-not $S.Plan.Nested) {
+            $S.Plan.DeferRename = [bool]($S.Plan.Items | Where-Object { [IO.Directory]::Exists($_.Target) -or [IO.File]::Exists($_.Target) } | Select-Object -First 1)
+            if (-not $S.Plan.DeferRename) { Move-Whole $S.Plan }
+        }
+        if ($S.Plan.Items.Count -eq 0) { Clear-CutClipboard; Stop-Work 'ok' "$($S.Renamed) item(s) moved directly without copying."; return }
     }
     $ui.Head.Text = 'Looking at the files...'; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
     # FAT and FAT32 store local time, so their dates can be an hour off after the clocks change.
@@ -2847,7 +2914,7 @@ function Start-QueuedWork {
 function Complete-Scan {
     $c = $S.Scan
     if ($c.Fatal) { Stop-Work 'failed' "Could not look through the files: $($c.Fatal)"; return }
-    # Files that cannot be seen would count as new: overwritten without asking, and removed again after Cancel.
+    # Files that cannot be seen would count as new and might be overwritten without asking.
     if ($c.DestUnreadable.Count -gt 0) { Stop-Work 'failed' 'Part of the destination could not be read, so it is not safe to copy: existing files there might be overwritten without asking. Nothing was copied.' ((@($c.DestUnreadable) | ForEach-Object { "Could not read: $_" }) -join "`n"); return }
     if ($c.Clashes.Count -gt 0) { Stop-Work 'failed' 'Some items at the destination have the same name but are a different kind: a file where a folder has to go, or the other way round. Nothing was copied. Rename or remove them, then paste again.' (@($c.Clashes) -join "`n"); return }
     if ($c.DiffFiles -gt 0 -and $OnConflict -eq 'ask') {
@@ -2856,12 +2923,17 @@ function Complete-Scan {
         $ui.AskList.Text = (@($c.Differs) | Select-Object -First 100 | ForEach-Object { $_.Substring($S.Plan.Dest.TrimEnd('\').Length + 1) }) -join "`n"
         Set-Phase 'ask'; [void]$win.Activate(); return
     }
-    Start-Copy $(if ($OnConflict -eq 'ask') { 'overwrite' } else { $OnConflict })
+    # With no conflicts there was no permission to overwrite a file that appears later.
+    Start-Copy $(if ($OnConflict -eq 'ask') { 'skip' } else { $OnConflict })
 }
 function Start-Copy([string]$Mode) {
     if (-not (Test-Endpoints)) { return }
     $made = 0
     $c = $S.Scan; $S.Mode = $Mode; $S.Fresh = $c.Fresh
+    if ($S.Plan.DeferRename) {
+        Move-Whole $S.Plan $c
+        if (-not $S.Plan.Items.Count) { Clear-CutClipboard; Stop-Work 'ok' "$($S.Renamed) item(s) moved directly without copying."; return }
+    }
     $S.Transfer.Mode = $Mode
     $extra = switch ($Mode) { 'overwrite' { $c.DiffBytes } 'both' { $c.DiffBytes } 'newer' { $c.NewerBytes } default { 0 } }
     $S.Total = $c.NewBytes + $extra
@@ -2886,7 +2958,7 @@ function Start-Copy([string]$Mode) {
 }
 function Start-Retry {
     $S.Steps = @($S.Steps | Where-Object { $null -ne $_.Retry })
-    # A previous run's new files no longer belong to this run's Cancel cleanup.
+    # Recheck which retry targets already exist.
     $S.Fresh = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $made = 0
     $S.Total = 0L
@@ -3022,6 +3094,7 @@ function Update-Connection {
     }
     $S.Probe = $null; $ui.Head.Text = $S.MoveHead; Set-Phase 'copy'
     if ($S.Disconnected -and $S.PendingExit -ge 8) {
+        $S.Steps[$S.StepNo].Reconnected = $true
         $S.JobNo--; $S.Rate.Clear(); Start-NextJob
     } else { Complete-Job $S.PendingExit }
 }
@@ -3047,6 +3120,26 @@ function Complete-Check {
     if (-not (Test-Endpoints)) { return }
     $S.Clock.Stop()
     $c = $S.Scan; $step = $S.Steps[$S.StepNo]
+    if ($step.Reconnected -and $c.Partials.Count -gt 0 -and -not $c.Fatal) {
+        $step.Reconnected = $false
+        $resumeJobs = @(foreach ($entry in $c.Partials.GetEnumerator()) {
+            $target = $entry.Key
+            $file = @{ Source=$entry.Value; Leaf=[IO.Path]::GetFileName($target); IsDir=$false }
+            $plan = @{ Items=@($file); Dest=[IO.Path]::GetDirectoryName($target) }
+            Get-Jobs $plan 'overwrite' $false 1 ($S.Resume -and -not $S.Transfer.LocalResume) $S.Dst $S.Resume $S.Transfer.ExactTime
+        })
+        if ($resumeJobs.Count) {
+            $before = if ($S.JobNo -gt 0) { @($S.Jobs[0..($S.JobNo - 1)]) } else { @() }
+            $after = if ($S.JobNo -lt $S.Jobs.Count) { @($S.Jobs[$S.JobNo..($S.Jobs.Count - 1)]) } else { @() }
+            $S.Jobs = @() + $before + $resumeJobs + $after
+            for ($j = $S.StepNo; $j -lt $S.Steps.Count; $j++) { $S.Steps[$j].End += $resumeJobs.Count }
+            $ui.Head.Text = $S.MoveHead
+            $S.Clock.Start()
+            Set-Phase 'copy'
+            Start-NextJob
+            return
+        }
+    }
     $S.Verified += $c.Checked
     if ($step.Unresolved) { $S.Exit = [Math]::Max([int]$S.Exit, [int]$step.Unresolved) }
     $bad = $c.NewFiles + $c.DiffFiles + $c.Clashes.Count
@@ -3068,6 +3161,7 @@ function Start-Clear {
     $plan = $S.Steps[$S.StepNo].Plan; $name = Get-StepName
     $ui.Head.Text = if ($name) { "Removing $name from the old place..." } else { 'Removing the originals...' }; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
     foreach ($i in $plan.Items) { $i.State = 'part' }      # until it is known that all of it is gone
+    if ($S.Plan.Nested) { $plan = @{ Items=@(Get-OuterItems $plan) } }
     $S.Scan = New-Scan $plan $null $S.Dst $true $S.Transfer
     if (Test-Quick) { Complete-Clear } else { Set-Phase 'clear' }
 }
@@ -3077,7 +3171,9 @@ function Complete-Clear {
     $S.NotGone += @($c.NotRemoved | ForEach-Object { "Still in the old place: $_" }) + @($c.Unreadable | ForEach-Object { "Could not open: $_" })
     if ($c.Fatal) { $S.NotGone += "Removing stopped: $($c.Fatal)" }
     $S.NotGone += @($c.Problems) + @($c.Clashes)
-    if ($c.Stayed -eq 0 -and $c.NotRemoved.Count -eq 0 -and $c.Unreadable.Count -eq 0 -and -not $c.Fatal -and -not $c.Problems.Count -and -not $c.Clashes.Count) { foreach ($i in $S.Steps[$S.StepNo].Plan.Items) { $i.State = 'moved' } }
+    foreach ($i in $S.Steps[$S.StepNo].Plan.Items) {
+        if (-not [IO.Directory]::Exists($i.Source) -and -not [IO.File]::Exists($i.Source) -and !$c.Fatal -and !$c.Unreadable.Count) { $i.State = 'moved' }
+    }
     Start-NextStep
 }
 function Start-NextStep {
@@ -3144,10 +3240,11 @@ function Stop-Copy {
         # Only the robocopy this window started. Kill works on a paused one too.
         if (-not $S.Proc.HasExited) { try { $S.Proc.Kill(); [void]$S.Proc.WaitForExit(5000) } catch { } }
         $S.Proc.Dispose(); $S.Proc = $null
-        $ui.Head.Text = 'Cancelling, removing unfinished files...'; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
+        $ui.Head.Text = 'Cancelling, checking for partial files...'; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
         [RoboPaste.Native]::KeepAwake($false); Close-Log
-        # Not the folders that are already moved: what is at the destination is all there is of them.
-        $S.Scan = New-Scan @{ Items=@($S.Plan.Items | Where-Object { -not $_.State }) } $S.Fresh $S.Dst; Set-Phase 'tidy'
+        # Report differences without running Keep both or removing anything.
+        $rules = [RoboPaste.Transfer]::new(); $rules.ExactTime = $S.Transfer.ExactTime
+        $S.Scan = New-Scan $S.Steps[$S.StepNo].Plan $S.Fresh $S.Dst $false $rules; Set-Phase 'tidy'
     } elseif ($S.Phase -eq 'check' -and $S.Mode -eq 'both') {
         # The worker can still be writing a numbered file. Wait for CopyFileEx
         # to acknowledge cancellation before releasing this disk to another window.
@@ -3167,15 +3264,10 @@ function Stop-Copy {
 }
 
 function Complete-Tidy {
-    # Only files that did not exist before this copy AND are not equal to their source.
-    Clear-RootAttributes $S.Plan
-    $left = @(); $gone = 0
-    foreach ($f in $S.Scan.Unfinished) { if ([RoboPaste.Native]::DeleteFile($f)) { $gone++ } else { $left += "Unfinished, could not be removed: $f" } }
-    $some = $S.WasCut -and (Get-MoveCount)
-    $msg = if ($some) { (Get-MoveNote).Trim() + $(if ($S.Scan.SameFiles) { " $($S.Scan.SameFiles) file(s) of the rest are at the destination already." }) } else { "$($S.Scan.SameFiles) file(s) are at the destination, complete." }
-    if ($gone) { $msg += " $gone unfinished one(s) were removed." }
-    if ($S.Mode -ne 'skip' -and $S.Scan.DiffFiles -gt $S.Scan.Unfinished.Count) { $msg += ' An existing file that was being replaced at that moment may be incomplete: paste again and choose "Replace all".' }
-    if (-not $some) { $msg += Get-MoveNote }
+    # A path missing at scan time might now hold someone else's work.
+    Clear-RootAttributes $S.Steps[$S.StepNo].Plan
+    $left = @($S.Scan.Unfinished | Select-Object -First 200 | ForEach-Object { "Possibly incomplete: $_" })
+    $msg = 'Destination files were left in place. Some may be incomplete. Check them before pasting again.' + (Get-MoveNote)
     Stop-Work 'stopped' $msg ($left -join "`n")
     if ($S.CloseAfter) { $win.Close() }
 }
@@ -3272,6 +3364,10 @@ function Start-Paste {
     try {
         if ($S.Phase -ne 'scan' -or -not $win.IsVisible) { return }
         Get-Sources
+        if ($ClipboardSequence -and $ClipboardSequence -ne [RoboPaste.Native]::GetClipboardSequenceNumber()) {
+            Stop-Work 'stopped' 'The clipboard changed. Nothing was pasted. Select the files again and press Ctrl+V.'
+            return
+        }
         if ($S.Phase -ne 'scan' -or -not $win.IsVisible) { return }
         Start-Work
     } catch { Stop-Work 'failed' "Something went wrong in this window: $($_.Exception.Message)" $_.ScriptStackTrace }

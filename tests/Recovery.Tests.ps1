@@ -45,6 +45,10 @@ function Test-LocalRecovery {
         } finally { $f.Dispose() }
         # Full-length partials less than two seconds apart used to pass /FFT.
         [IO.File]::SetLastWriteTimeUtc("$to\$leaf",$stamp.AddSeconds(1))
+        if ($leaf -eq 'truncated.bin') {
+            [IO.File]::SetAttributes("$from\$leaf", 'NotContentIndexed')
+            [IO.File]::SetAttributes("$to\$leaf", 'NotContentIndexed')
+        }
     }
     $r = Receive-TestCopy (Start-TestCopy 'skip' $from "$targetRoot\to" '-OnConflict skip -Restartable') 'skip'
     Assert 'skip policy prevents resuming' ($r.outcome -eq 'ok' -and !$r.reused -and (Get-Item -LiteralPath "$to\truncated.bin").Length -eq 4MB)

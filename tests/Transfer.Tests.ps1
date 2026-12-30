@@ -61,6 +61,15 @@ try {
     Assert "verified move and restartable mode $($r | ConvertTo-Json -Compress)" ($r.outcome -eq 'ok' -and $r.note -match 'SHA-256' -and $r.jobs[0] -match ' /Z\b' -and -not [IO.Directory]::Exists($source))
     Assert 'keep both respects incoming and existing names' ([IO.File]::ReadAllText("$target\sub\a (4).txt") -eq 'incoming' -and [IO.File]::ReadAllText("$target\sub\a.txt") -eq 'old' -and [IO.File]::ReadAllText("$target\sub\a (3).txt") -eq 'unrelated')
     Assert 'extensionless dot file numbered' ([IO.File]::Exists("$target\.env (2)"))
+    Put "$source\late.txt" 'incoming'
+    $r = Receive-Transfer (Start-Transfer '-ClipboardSequence 4294967295 -Cut')
+    Assert 'stale Ctrl+V request stops before any move' ($r.outcome -eq 'stopped' -and $r.note -match 'clipboard changed' -and [IO.File]::Exists("$source\late.txt"))
+    $hook = 'function Start-Copy([string]$Mode) {'
+    $late = $code.Replace($hook, $hook + [Environment]::NewLine + "    [IO.File]::WriteAllText('$target\late.txt', 'someone else')")
+    [IO.File]::WriteAllText("$work\late.ps1", $late)
+    $r = Receive-Transfer (Start-Transfer '-Cut' "$work\late.ps1")
+    Assert 'an unapproved conflict after scanning preserves both files' ($r.outcome -eq 'problems' -and [IO.File]::ReadAllText("$source\late.txt") -eq 'incoming' -and [IO.File]::ReadAllText("$target\late.txt") -eq 'someone else')
+    [IO.File]::Delete("$source\late.txt")
     Put "$source\sub\bad.txt" 'abcd'
     Put "$target\sub\bad.txt" 'efgh'
     Put "$source\sub\good.txt" 'copied once'
@@ -79,7 +88,9 @@ try {
         if (-not $S.Simulated) {
             $S.Simulated = $true
             $code = 8
-            [IO.File]::Delete((Join-Path $S.Dest 'Set\reconnected.txt'))
+            $partial = Join-Path $S.Dest 'Set\reconnected.txt'
+            [IO.File]::WriteAllText($partial, 'part')
+            [IO.File]::SetLastWriteTimeUtc($partial, [datetime]::new(1980, 1, 1, 0, 0, 0, [DateTimeKind]::Utc))
         }
 '@
     $probeOnce = @'

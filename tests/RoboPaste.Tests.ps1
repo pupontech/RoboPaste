@@ -115,10 +115,11 @@ try {
     foreach ($m in @('overwrite',''), @('newer','/XC /XO'), @('skip','/XC /XN /XO')) {
         $jobs = @(Get-Jobs $plan $m[0] $false)
         Assert "$($m[0]): one job for the folder, one for the loose file" ($jobs.Count -eq 2) $jobs.Count
+        Assert "$($m[0]): only folder jobs change destination folder attributes" ($jobs[0] -match '/DCOPY:DAT' -and $jobs[1] -match '/NODCOPY' -and $jobs[1] -notmatch '/DCOPY:')
         foreach ($job in $jobs) {
             $got = @([regex]::Matches($job, '/X[CNO]\b') | ForEach-Object Value | Sort-Object) -join ' '
             Assert "$($m[0]): exclusion switches are '$($m[1])'" ($got -eq $m[1]) $got
-            Assert "$($m[0]): never mirrors, purges or moves" ($job -notmatch '/(MIR|PURGE|MOVE?)\b' -and $job -match '/COPY:DAT /DCOPY:DAT' -and $job -match '/FFT') $job
+            Assert "$($m[0]): never mirrors, purges or moves" ($job -notmatch '/(MIR|PURGE|MOVE?)\b' -and $job -match '/COPY:DAT ' -and $job -match '/FFT') $job
         }
     }
 
