@@ -249,9 +249,20 @@ try {
     New-File "$inDir\two" '' $base
     [IO.Directory]::SetLastWriteTimeUtc($inDir,$base)
     $plan = Get-Plan @($inDir) $outDir
-    $batch = (Wait-Scan (New-Scan $plan $null -PrepareCopy $true)).Batch
-    $batch.Paused = $true; $batch.Start(4); $batch.Cancel = $true
-    [void](Wait-Scan $batch)
+    $rules = [RoboPaste.Transfer]::new()
+    $rules.Mode = 'skip'
+    $scan = Wait-Scan (New-Scan $plan $null -Transfer $rules -PrepareCopy $true)
+    $rules.Moving = $true
+    Assert 'no direct dispatch for moves' ($null -eq $scan.StartDirect(4))
+    $rules.Moving = $false; $rules.LocalResume = $true
+    Assert 'no direct dispatch for restartable copies' ($null -eq $scan.StartDirect(4))
+    $rules.LocalResume = $false; $rules.Mode = 'overwrite'
+    Assert 'no direct dispatch for overwrite' ($null -eq $scan.StartDirect(4))
+    $rules.Mode = 'skip'
+    $scan.Batch.Paused = $true
+    $batch = $scan.StartDirect(4)
+    Assert 'dispatch consumes a fresh batch once' ($batch -and $null -eq $scan.StartDirect(4))
+    $batch.CancelAndWait()
     Assert 'cancel while paused leaves the destination empty' (-not [IO.Directory]::Exists("$outDir\in"))
     $batch = (Wait-Scan (New-Scan $plan $null -PrepareCopy $true)).Batch
     $batch.Start(4); [void](Wait-Scan $batch)

@@ -83,9 +83,11 @@ For a failed file, fix the cause, such as an app holding the file open. Check bo
 
 ## How RoboPaste copies files
 
-For new files on local SSDs and hard drives formatted as NTFS or ReFS, RoboPaste can call Windows directly through `CopyFileEx`. This avoids starting Robocopy for small transfers. The limits are 128 MiB total, 2,048 files, 256 folders and an average file size below 8 MiB. If a file appears at the destination after the scan, the direct copy refuses to overwrite it.
+RoboPaste can scan local files while the copy window opens. If a paste has to wait for another transfer, RoboPaste checks the destination again when the disk is free. Moves wait until the window is visible.
 
-Folder merges, network copies, restartable transfers, files with extra data streams and moves that require copying use Robocopy. Both copy methods use the same limits on simultaneous files.
+When all files are new and both drives use NTFS or ReFS, RoboPaste can copy directly through Windows `CopyFileEx` using the file cache. This works on local SSDs and hard drives for up to 4 GiB, 8,192 files and 256 folders per batch. If a file appears at the destination after the scan, RoboPaste leaves it alone.
+
+RoboPaste uses Robocopy for folder merges, network copies, restartable transfers, files with extra data streams and moves that require copying. Both methods limit how many files they copy at once and check the destination afterwards.
 
 ### Robocopy settings by drive type
 

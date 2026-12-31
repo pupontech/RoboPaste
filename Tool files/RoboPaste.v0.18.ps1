@@ -1,5 +1,5 @@
 <#
-RoboPaste copies files with Robocopy or, for small local batches, CopyFileEx.
+RoboPaste uses CopyFileEx for eligible local copies and Robocopy for other transfers.
 
   Copy files in Explorer (Ctrl+C), right-click the destination folder, "Paste with Robocopy".
   Can also offer itself on Ctrl+V (off until switched on): then a hidden helper (-Watch) runs from sign-in and asks
@@ -50,7 +50,7 @@ function Show-StartError($Err) {
 # Any error that stops the script ends up here. Tests get the plain error instead of a box.
 trap { if ($LibOnly -or $ResultFile -or ($PendingPaste -and -not $PendingPaste.Dest)) { break }; Show-StartError $_; exit 1 }
 
-$ScriptVersion = 'v0.17'
+$ScriptVersion = 'v0.18'
 $Threads = 8                  # Select-Threads lowers this for HDD and USB drives
 $BigFileAverage = 8MB         # average file size from which unbuffered copying (/J) is used
 $AppDir = if ($env:ROBOPASTE_APPDIR) { $env:ROBOPASTE_APPDIR } else { Join-Path $env:LOCALAPPDATA 'RIT-RoboPaste' }   # the variable is for tests
@@ -281,7 +281,26 @@ namespace RoboPaste {
     string[] src, dst; bool[] isDir;
     public bool[] Roots;      // whole drives; a mapped one is a share path by now and no longer looks like "X:\"
     public int Workers = 1;
-    public SmallCopy Batch;
+    const int MaxDirectFiles = 8192, MaxDirectFolders = 256;
+    const long MaxDirectBytes = 4L * 1024 * 1024 * 1024;
+    public DirectCopy Batch;
+
+    public bool CanStartDirect {
+      get {
+        return Done && !Cancel && Fatal == null && Batch != null && Before == null && !Remove &&
+               Transfer != null && !Transfer.Moving && !Transfer.LocalResume && Files > 0 &&
+               Files == Fresh.Count && Files == NewFiles && Files == Batch.Files.Count &&
+               Links == 0 && Unreadable.Count == 0 && Clashes.Count == 0;
+      }
+    }
+    // The caller holds the volume locks and has checked identity and free space.
+    public DirectCopy StartDirect(int workers) {
+      if (!CanStartDirect || Transfer.Mode != "skip") return null;
+      DirectCopy copy = Batch;
+      Batch = null;
+      copy.Start(workers);
+      return copy;
+    }
     string itemRoot;
     readonly object sync = new object();
     readonly ManualResetEventSlim doneEvent = new ManualResetEventSlim(false);
@@ -376,7 +395,7 @@ namespace RoboPaste {
     void Walk(string s, string d, bool look, bool root, bool unknown) {
       if (Cancel) return;
       if (Batch != null) {
-        if (root || d.Length >= 240 || s.Length >= 240 || s.EndsWith(".") || s.EndsWith(" ") || Batch.Folders.Count >= 256 ||
+        if (root || d.Length >= 240 || s.Length >= 240 || s.EndsWith(".") || s.EndsWith(" ") || Batch.Folders.Count >= MaxDirectFolders ||
             (look && GetFileAttributesW(Long(d)) != None) || (GetFileAttributesW(Long(s)) & ~0x20B7u) != 0) Batch = null;
         else Batch.Folders.Add(new KeyValuePair<string,string>(s, d));
       }
@@ -557,10 +576,16 @@ namespace RoboPaste {
 
     // Copy only paths the scan found missing. COPY_FILE_FAIL_IF_EXISTS protects
     // files created by another process between the scan and the copy.
-    public sealed class SmallCopy {
+    public sealed class DirectCopy {
       internal readonly List<KeyValuePair<string,string>> Folders = new List<KeyValuePair<string,string>>();
       internal readonly List<KeyValuePair<string,string>> Files = new List<KeyValuePair<string,string>>();
       public volatile bool Cancel, Paused, Done, Fallback;
+      readonly ManualResetEventSlim stopped = new ManualResetEventSlim();
+      public void CancelAndWait() {
+        Cancel = true;
+        stopped.Wait();
+      }
+      const uint FailIfExists = 1;
       public volatile string Current;
       public string Error;
       public long Written;
@@ -572,7 +597,7 @@ namespace RoboPaste {
         ThreadPool.QueueUserWorkItem(delegate {
           try { Copy(workers); }
           catch (Exception e) { Error = e.GetBaseException().Message; }
-          finally { Done = true; }
+          finally { Done = true; stopped.Set(); }
         });
       }
       void Copy(int workers) {
@@ -600,7 +625,7 @@ namespace RoboPaste {
               uint index, uint reason, IntPtr src, IntPtr dst, IntPtr data) {
             Interlocked.Add(ref Written, done - last); last = done;
             return ShouldStop() ? 1u : 0u;
-          }, IntPtr.Zero, IntPtr.Zero, 1) && !Cancel) {
+          }, IntPtr.Zero, IntPtr.Zero, FailIfExists) && !Cancel) {
             int err = Marshal.GetLastWin32Error();
             // Robocopy can retry a missing file. An existing target may belong
             // to someone else or be incomplete, even if its size looks right.
@@ -656,7 +681,7 @@ namespace RoboPaste {
       if (has && (o.Attr & 0x10) != 0) { Clashes.Add(where + "  (a folder is in the way of this file)"); return; }
       long z = Size(f); Files++; Bytes += z;
       if (Batch != null) {
-        if (has || unknown || Files > 2048 || Bytes > 128L * 1024 * 1024 || (f.Attr & ~0x20A7u) != 0) Batch = null;
+        if (has || unknown || Files > MaxDirectFiles || Bytes > MaxDirectBytes || (f.Attr & ~0x20A7u) != 0) Batch = null;
         else Batch.Files.Add(new KeyValuePair<string,string>(from, where));
       }
       if (unknown) return;                                            // neither new nor existing: never in Fresh
@@ -764,6 +789,84 @@ namespace RoboPaste {
       }
     }
   }
+  public sealed class Endpoint {
+    public readonly string Path, Mount, Identity, Resource;
+    Endpoint(string path) {
+      Path = path;
+      Mount = Drive.Mount(path);
+      Identity = Drive.Identity(path);
+      Resource = String.IsNullOrEmpty(Identity) ? System.IO.Path.GetPathRoot(path) : Drive.Resource(Identity);
+    }
+    public static Endpoint[] Collect(string dest, string[] sources, bool[] folders) {
+      var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      var result = new List<Endpoint>();
+      seen.Add(dest);
+      result.Add(new Endpoint(dest));
+      for (int i = 0; i < sources.Length; i++) {
+        string path = folders[i] ? sources[i] : System.IO.Path.GetDirectoryName(sources[i]);
+        if (seen.Add(path)) result.Add(new Endpoint(path));
+      }
+      return result.ToArray();
+    }
+  }
+  // The UI thread owns the volume locks. If the scan outlasts the 20 ms
+  // wait, the window monitors it and starts the copy after rendering.
+  public sealed class LocalPaste {
+    public readonly Scan Scan = new Scan();
+    public readonly Endpoint[] Endpoints;
+    public readonly CopyQueue Queue;
+    public readonly System.Diagnostics.Stopwatch Clock = new System.Diagnostics.Stopwatch();
+    public Scan.DirectCopy Worker;
+    public int Threads;
+    public bool UnbufferedFallback;
+    LocalPaste(Endpoint[] endpoints) {
+      Endpoints = endpoints;
+      Queue = new CopyQueue(Array.ConvertAll(endpoints, e => e.Resource));
+    }
+    public static int WorkerCount(bool slowSource, bool slowDest, long count, long bytes, int limit) {
+      if (slowSource) return 1;
+      if (!slowDest) return limit;
+      return count >= 32 && bytes <= count * 1048576L ? 4 : 2;
+    }
+    public static LocalPaste TryBegin(string dest, string[] sources, string[] targets, bool[] folders,
+                                     Transfer transfer, int limit, long bigFile) {
+      if (transfer.Moving || transfer.LocalResume) return null;
+      var endpoints = Endpoint.Collect(dest, sources, folders);
+      bool slowSource = false, slowDest = false;
+      foreach (var e in endpoints) {
+        if (String.IsNullOrEmpty(e.Identity) || !Drive.ExactTimes(e.Path)) return null;
+        string kind = Drive.Kind(e.Path);
+        if (kind != "ssd" && kind != "hdd") return null;
+        if (kind == "hdd") {
+          if (e.Path == dest) slowDest = true;
+          else slowSource = true;
+        }
+      }
+      var job = new LocalPaste(endpoints);
+      bool handedOff = false;
+      try {
+        if (!job.Queue.TryEnter() || !job.SameVolumes()) return null;
+        var scan = job.Scan;
+        scan.Transfer = transfer;
+        scan.Batch = new Scan.DirectCopy();
+        scan.Start(sources, targets, folders);
+        if (scan.WaitDone(20) && scan.CanStartDirect && job.SameVolumes() && Native.Free(dest) >= scan.Bytes) {
+          transfer.Mode = "skip";
+          job.Threads = WorkerCount(slowSource, slowDest, scan.Files, scan.Bytes, limit);
+          job.UnbufferedFallback = !slowDest && scan.Bytes / scan.Files >= bigFile;
+          job.Clock.Start();
+          job.Worker = scan.StartDirect(job.Threads);
+        }
+        handedOff = true;
+        return job;
+      } finally { if (!handedOff) job.Queue.Dispose(); }
+    }
+    bool SameVolumes() {
+      foreach (var e in Endpoints)
+        if (!String.Equals(e.Identity, Drive.Identity(e.Mount), StringComparison.OrdinalIgnoreCase)) return false;
+      return true;
+    }
+  }
   public static class Drive {
     [DllImport("mpr.dll", CharSet = CharSet.Unicode)] static extern int WNetGetConnectionW(string local, System.Text.StringBuilder remote, ref int size);
     public static string Mount(string path) {
@@ -829,6 +932,10 @@ namespace RoboPaste {
       if (path.StartsWith(@"\\") || !GetVolumePathNameW(path, root, 1024) || root.Length != 3 ||
           GetDriveTypeW(root.ToString()) == 4) return null;
       return root.ToString(0, 2).ToUpperInvariant();
+    }
+    public static bool FixedPath(string path) {
+      return !String.IsNullOrEmpty(path) && path.Length >= 3 && path[1] == ':' &&
+             path[2] == '\\' && GetDriveTypeW(path.Substring(0, 3)) == 3;
     }
     public static string Kind(string path) {
       System.Text.StringBuilder root = new System.Text.StringBuilder(1024), vol = new System.Text.StringBuilder(128);
@@ -1155,7 +1262,7 @@ function Get-Plan([string[]]$Sources, [string]$Destination) {
     try { $to = Get-NormalPath $Destination } catch { $plan.Error = "That destination is not a usable folder: $Destination"; return $plan }
     if (-not $to -or -not [IO.Directory]::Exists($to)) { $plan.Error = "The destination folder cannot be opened: $Destination"; return $plan }
     $plan.Dest = $to
-    $seen = @{}; $items = New-Object Collections.ArrayList
+    $seen = @{}; $items = [Collections.ArrayList]::new()
     foreach ($raw in $Sources) {
         if (-not $raw -or -not $raw.Trim()) { continue }
         try { $s = Get-NormalPath $raw } catch { $plan.Error = "Not a usable path: $raw"; return $plan }
@@ -1181,30 +1288,34 @@ function Get-Plan([string[]]$Sources, [string]$Destination) {
 }
 
 function Select-Threads([hashtable[]]$Sides, [long]$Files = 0, [long]$Bytes = 0) {
-    $net = (@($Sides | Where-Object { $_.Kind -eq 'network' }).Count -gt 0)
-    $names = @{ hdd='a hard drive'; usb='a USB stick or memory card' }
-    $slow = @($Sides | Where-Object { $names.ContainsKey($_.Kind) })
-    if ($slow.Count -gt 0) {
-        $slowSrc = @($slow | Where-Object { -not $_.Dest })
-        $slowDst = @($slow | Where-Object { $_.Dest })
-        if ($slowSrc.Count -eq 0 -and $slowDst.Count -gt 0) {
-            $x = $slowDst[0]
-            # Overlap small cached writes, but limit competing seeks on larger files.
-            $n = if ($Files -ge 32 -and $Bytes / $Files -le 1MB) { 4 } else { 2 }
-            return @{ Count=$n; Network=$net; SlowDest=$true; Why="$n files at a time: $($x.Name) is $($names[$x.Kind]) at the destination" }
+    $net = $false; $source = $null; $dest = $null
+    foreach ($side in $Sides) {
+        if ($side.Kind -eq 'network') { $net = $true }
+        if ($side.Kind -in 'hdd','usb') {
+            if ($side.Dest) { $dest = $side } else { $source = $side }
         }
-        $x = if ($slowSrc.Count -gt 0) { $slowSrc[0] } else { $slow[0] }
-        return @{ Count=1; Network=$net; SlowDest=($slowDst.Count -gt 0); Why="One file at a time: $($x.Name) is $($names[$x.Kind])" }
+    }
+    if ($source -or $dest) {
+        $names = @{ hdd='a hard drive'; usb='a USB stick or memory card' }
+        $n = [RoboPaste.LocalPaste]::WorkerCount([bool]$source, [bool]$dest, $Files, $Bytes, $Threads)
+        if ($source) {
+            return @{ Count=$n; Network=$net; SlowDest=[bool]$dest; Why="One file at a time: $($source.Name) is $($names[$source.Kind])" }
+        }
+        return @{ Count=$n; Network=$net; SlowDest=$true; Why="$n files at a time: $($dest.Name) is $($names[$dest.Kind]) at the destination" }
     }
     @{ Count=$Threads; Network=$net; SlowDest=$false; Why=if ($net) { "$Threads files at a time (network share)" } else { "$Threads files at a time" } }
 }
 function Get-Sides($Plan) {
     $roots = @{}
-    foreach ($p in @($Plan.Items | ForEach-Object Source) + $Plan.Dest) {
-        $root = [IO.Path]::GetPathRoot($p); $isDest = ($p -eq $Plan.Dest); $where = if ($isDest) { $p } else { [IO.Path]::GetDirectoryName($p) }
-        if (-not $where) { $where = $p }
-        if (-not $roots.ContainsKey($where)) { $roots[$where] = 1; @{ Name=$root.TrimEnd('\'); Kind=[RoboPaste.Drive]::Kind($where); Fat=[RoboPaste.Drive]::IsFat($where); Exact=[RoboPaste.Drive]::ExactTimes($where); Dest=$isDest } }
+    foreach ($item in $Plan.Items) {
+        $where = if ($item.IsDir) { $item.Source } else { [IO.Path]::GetDirectoryName($item.Source) }
+        if (-not $roots.ContainsKey($where)) { $roots[$where] = 1; Get-Side $where $false }
     }
+    Get-Side $Plan.Dest $true
+}
+function Get-Side([string]$Path, [bool]$Dest) {
+    @{ Name=[IO.Path]::GetPathRoot($Path).TrimEnd('\'); Kind=[RoboPaste.Drive]::Kind($Path)
+       Fat=[RoboPaste.Drive]::IsFat($Path); Exact=[RoboPaste.Drive]::ExactTimes($Path); Dest=$Dest }
 }
 
 function Get-Jobs($Plan, [string]$Mode, [bool]$Unbuffered, [int]$Count = $Threads, [bool]$Network = $false, [bool]$Dst = $false, [bool]$Resume = $false, [bool]$Exact = $false) {
@@ -1251,7 +1362,7 @@ function Get-OuterItems($Plan) {
 }
 function Get-Steps($Plan, [bool]$Cut) {
     # What is copied, checked and (after Cut) removed together.
-    $sets = New-Object Collections.ArrayList
+    $sets = [Collections.ArrayList]::new()
     if (-not $Cut -or $Plan.Nested) { [void]$sets.Add($Plan.Items) } else {
         foreach ($i in $Plan.Items) { if ($i.IsDir) { [void]$sets.Add(@($i)) } }
         $loose = @($Plan.Items | Where-Object { -not $_.IsDir }); if ($loose.Count) { [void]$sets.Add($loose) }
@@ -1260,24 +1371,17 @@ function Get-Steps($Plan, [bool]$Cut) {
 }
 
 function New-Scan($Plan, $Before, [bool]$Dst = $false, [bool]$Remove = $false, $Transfer = $null, [int]$Workers = 1, [bool]$PrepareCopy = $false) {
-    $s = New-Object RoboPaste.Scan; $s.Dst = $Dst; $s.Remove = $Remove
-    if ($PrepareCopy) { $s.Batch = [RoboPaste.Scan+SmallCopy]::new() }
+    $s = [RoboPaste.Scan]::new(); $s.Dst = $Dst; $s.Remove = $Remove
+    if ($PrepareCopy) { $s.Batch = [RoboPaste.Scan+DirectCopy]::new() }
     $s.Transfer = $Transfer; $s.Workers = $Workers
-    $s.Roots = [bool[]]@($Plan.Items | ForEach-Object { [bool]$_.Root })
+    $s.Roots = [bool[]]$Plan.Items.Root
     if ($null -ne $Before) { $s.Before = $Before }
-    $s.Start([string[]]@($Plan.Items | ForEach-Object Source), [string[]]@($Plan.Items | ForEach-Object Target), [bool[]]@($Plan.Items | ForEach-Object IsDir))
+    $s.Start([string[]]$Plan.Items.Source, [string[]]$Plan.Items.Target, [bool[]]$Plan.Items.IsDir)
     $s
 }
 
 function Get-Endpoints($Plan) {
-    $paths = @($Plan.Dest) + @($Plan.Items | ForEach-Object {
-        if ($_.IsDir) { $_.Source } else { [IO.Path]::GetDirectoryName($_.Source) }
-    })
-    foreach ($path in ($paths | Sort-Object -Unique)) {
-        $id = [RoboPaste.Drive]::Identity($path)
-        $resource = if ($id) { [RoboPaste.Drive]::Resource($id) } else { [IO.Path]::GetPathRoot($path) }
-        [pscustomobject]@{ Path=$path; Mount=[RoboPaste.Drive]::Mount($path); Identity=$id; Resource=$resource }
-    }
+    [RoboPaste.Endpoint]::Collect($Plan.Dest, $Plan.Items.Source, $Plan.Items.IsDir)
 }
 function Resolve-TransferPath([string]$Path, $Mappings) {
     $root = [IO.Path]::GetPathRoot($Path)
@@ -3046,7 +3150,7 @@ function Show-Paths {
     $ui.BtnStart.Content = Get-Verb
     if ($S.Phase -eq 'setup') { Set-Note $(if ($S.WasCut) { 'These were cut (Ctrl+X), so they will be moved: each folder is removed from the old place once all of it has arrived and been checked.' } else { '' }) }
 }
-function Get-Clip($data) {
+function Get-Clip($data, [bool]$Once = $false) {
     # Another program can hold the clipboard for a moment. That must not look like an empty one, so try for some seconds.
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
@@ -3064,7 +3168,7 @@ function Get-Clip($data) {
             }
         } catch { }
         $S.WasCut = $false; $S.ClipBusy = $true
-        if ($data -or $clock.Elapsed.TotalSeconds -gt 6) { return }
+        if ($Once -or $data -or $clock.Elapsed.TotalSeconds -gt 6) { return }
         Start-Sleep -Milliseconds 100
     }
 }
@@ -3128,13 +3232,43 @@ function Start-Work {
     if ($S.Plan.Error) { Set-Phase 'setup'; Show-Paths; $ui.Head.Text = "Cannot $((Get-Verb).ToLower()) this"; Set-Note $S.Plan.Error 'Danger'; $S.Outcome='refused'; return }
     # A whole drive cannot be cut in Explorer, and emptying one is never what a paste should do.
     if ($S.WasCut -and @($S.Plan.Items | Where-Object Root).Count) { $S.WasCut = $false }
+    $S.Transfer = [RoboPaste.Transfer]::new()
+    $S.Transfer.Verify = [bool]$ui.Verify.IsChecked
+    $S.Transfer.Moving = $S.WasCut
+    $local = $null
+    if (-not $win.IsVisible -and -not $S.WasCut -and -not $ui.Resume.IsChecked -and
+        $OnConflict -in 'ask','skip' -and $S.Plan.Items.Root -notcontains $true) {
+        $items = $S.Plan.Items
+        $local = [RoboPaste.LocalPaste]::TryBegin($S.Plan.Dest, $items.Source, $items.Target, $items.IsDir, $S.Transfer, $Threads, $BigFileAverage)
+        if ($local) {
+            $S.Queue = $local.Queue
+            $S.Endpoints = $local.Endpoints
+            $S.Scan = $local.Scan
+            $S.Direct = $local.Worker
+        }
+    }
     $S.Dest = $S.Plan.Dest; $S.Errors.Clear(); $S.Stopped=$false; $S.Exit=0; $S.Renamed=0; $S.Removed=0L
     $S.All = @($S.Plan.Items); $S.Steps=@(); $S.StepNo=0; $S.Failed=0; $S.Bad=0L; $S.Shut=0; $S.Links=0L; $S.Kept=0L; $S.Stayed=0L; $S.Fatal=''; $S.List=@(); $S.NotGone=@()
-    $S.Transfer = [RoboPaste.Transfer]::new(); $S.Transfer.Verify = [bool]$ui.Verify.IsChecked
-    $S.Transfer.Moving = $S.WasCut
     $S.RetryCount = 0; $S.Verified = 0L; $S.Retrying = $false
     Show-Paths; Set-Details ''
     Set-Note $(if ($S.WasCut) { 'You used Cut: each folder is removed from the old place once all of it has arrived and been checked.' } else { '' })
+    if ($local) {
+        $S.Resume = $S.UserResume = $S.AutoResume = $S.Dst = $false
+        if ($S.Direct) {
+            $S.Mode = 'skip'; $S.Fresh = $S.Scan.Fresh; $S.Total = $S.Scan.Bytes; $S.KeepDiff = 0
+            $S.Clock = $local.Clock
+            $S.Workers = [Math]::Min(4, $local.Threads)
+            $S.CopyThreads = $local.Threads
+            $S.Unbuffered = $local.UnbufferedFallback
+            $S.Network = $S.Restartable = $false
+            $ui.Hint.Text = if ($local.Threads -eq 1) { 'One file at a time' } else { "$($local.Threads) files at a time" }
+            Show-Copy $S.Scan.Files
+        } else {
+            $S.Sides = @(Get-Sides $S.Plan)
+            $timer.Interval = [TimeSpan]::FromMilliseconds(25)
+        }
+        return
+    }
     $S.Endpoints = @(Get-Endpoints $S.Plan)
     foreach ($endpoint in $S.Endpoints) {
         if ($endpoint.Path.StartsWith('\\')) { continue }
@@ -3185,17 +3319,21 @@ function Start-QueuedWork {
     }
     $ui.Head.Text = 'Looking at the files...'; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
     # FAT and FAT32 store local time, so their dates can be an hour off after the clocks change.
-    $S.Sides = @(Get-Sides $S.Plan); $S.Dst = @($S.Sides | Where-Object { $_.Fat }).Count -gt 0
+    $S.Sides = @(Get-Sides $S.Plan)
+    $S.Dst = $S.Sides.Fat -contains $true
     $S.UserResume = [bool]$ui.Resume.IsChecked
-    $S.AutoResume = @($S.Sides | Where-Object { $_.Kind -in 'network','usb' }).Count -gt 0
+    $network = $S.Sides.Kind -contains 'network'
+    $S.AutoResume = $network -or $S.Sides.Kind -contains 'usb'
     $S.Resume = $S.UserResume -or $S.AutoResume
-    $S.Transfer.LocalResume = $S.Resume -and -not @($S.Sides | Where-Object { $_.Kind -eq 'network' }).Count
-    $S.Transfer.ExactTime = $S.Transfer.LocalResume -and -not $S.Dst -and -not @($S.Sides | Where-Object { -not $_.Exact }).Count
+    $exact = $S.Sides.Exact -notcontains $false
+    $S.Transfer.LocalResume = $S.Resume -and -not $network
+    $S.Transfer.ExactTime = $S.Transfer.LocalResume -and -not $S.Dst -and $exact
     $prepare = -not $S.WasCut -and -not $S.Resume -and $OnConflict -in 'ask','skip' -and
-               -not @($S.Sides | Where-Object { -not $_.Exact -or $_.Kind -notin 'ssd','hdd' }).Count
+               $exact -and $S.Sides.Kind -notcontains 'unknown'
     $S.Scan = New-Scan $S.Plan $null $S.Dst $false $S.Transfer -PrepareCopy $prepare
-    Set-Phase 'scan'
-    if ($S.Scan.WaitDone(5)) { Complete-Scan }
+    if ($S.Phase -ne 'scan') { Set-Phase 'scan' }
+    if ($win.IsVisible -and $S.Scan.WaitDone(5)) { Complete-Scan }
+    else { $timer.Interval = [TimeSpan]::FromMilliseconds(25) }
 }
 function Complete-Scan {
     $c = $S.Scan
@@ -3214,7 +3352,6 @@ function Complete-Scan {
 }
 function Start-Copy([string]$Mode) {
     if (-not (Test-Endpoints)) { return }
-    $made = 0
     $c = $S.Scan; $S.Mode = $Mode; $S.Fresh = $c.Fresh
     if ($S.Plan.DeferRename) {
         Move-Whole $S.Plan $c
@@ -3233,24 +3370,34 @@ function Start-Copy([string]$Mode) {
     $need = $c.NewBytes + $(switch ($Mode) { 'overwrite' { $c.DiffGrow } 'both' { $c.DiffBytes } 'newer' { $c.NewerGrow } default { 0 } })
     if ($free -ge 0 -and $need -gt $free) { Stop-Work 'failed' ("Not enough room at the destination: {0} needed, {1} free. Nothing was copied." -f (Get-Size $need),(Get-Size $free)); return }
     $how = Select-Threads $S.Sides $count $S.Total; $ui.Hint.Text = $how.Why; $S.Workers = [Math]::Min(4, $how.Count)
-    $S.Steps = @(Get-Steps $S.Plan $S.WasCut); $S.StepNo = 0
-    $S.Jobs = @(foreach ($step in $S.Steps) {
-        # Keep the Windows write cache on for HDD and USB destinations.
-        $jobs = @(Get-Jobs $step.Plan $Mode ($count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage -and -not $how.SlowDest) $how.Count $how.Network $S.Dst $S.Restartable $S.Transfer.ExactTime)
-        $made += $jobs.Count; $step.End = $made; $jobs
-    })
-    $S.JobNo = 0; $S.Base = 0L; $S.Cur = 0L; $S.Reused = 0L; $S.Rate.Clear(); $S.Clock = [Diagnostics.Stopwatch]::StartNew()
-    $S.LogPath = Join-Path ([IO.Path]::GetTempPath()) ("RoboPaste-" + [guid]::NewGuid().ToString('N') + '.log')
-    $S.Count = $count; $S.Name = ''
+    $S.CopyThreads = $how.Count
+    $S.Network = $how.Network
+    $S.Unbuffered = $count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage -and -not $how.SlowDest
+    $S.Clock = [Diagnostics.Stopwatch]::StartNew()
+    $S.Direct = $c.StartDirect($S.CopyThreads)
+    Show-Copy $count
+}
+function Show-Copy([long]$Count) {
+    $S.JobNo = 0; $S.Base = 0L; $S.Cur = 0L; $S.Reused = 0L; $S.Rate.Clear()
+    $S.StepNo = 0
+    $S.Steps = @(Get-Steps $S.Plan $S.WasCut)
+    $S.Jobs = @()
+    $S.LogPath = [IO.Path]::Combine([IO.Path]::GetTempPath(), ("RoboPaste-" + [guid]::NewGuid().ToString('N') + '.log'))
+    $S.Count = $Count; $S.Name = ''
     $ui.Head.Text = $S.MoveHead = "$(if ($S.WasCut) { 'Moving' } else { 'Copying' }) $('{0:N0}' -f $count) file(s), $(Get-Size $S.Total)"
     [RoboPaste.Native]::KeepAwake($true)
     Set-Phase 'copy'
-    if ($c.Batch -and $Mode -eq 'skip' -and $count -gt 0 -and $count -eq $c.Fresh.Count -and
-        -not $c.Links -and -not $c.Unreadable.Count -and $S.Total / $count -lt $BigFileAverage) {
-        $S.Direct = $c.Batch
-        $S.Direct.Start($how.Count)
+    if ($S.Direct) {
         $timer.Interval = [TimeSpan]::FromMilliseconds(35)
-    } else { Start-NextJob }
+    } else { Start-Robocopy }
+}
+function Start-Robocopy {
+    $made = 0
+    $S.Jobs = @(foreach ($step in $S.Steps) {
+        $jobs = @(Get-Jobs $step.Plan $S.Mode $S.Unbuffered $S.CopyThreads $S.Network $S.Dst $S.Restartable $S.Transfer.ExactTime)
+        $made += $jobs.Count; $step.End = $made; $jobs
+    })
+    Start-NextJob
 }
 function Start-Retry {
     $S.Steps = @($S.Steps | Where-Object { $null -ne $_.Retry })
@@ -3318,8 +3465,7 @@ function Update-DirectCopy {
     }
     if ($worker.Error) { Stop-Work 'failed' 'Could not complete the copy. Check the destination before pasting again.' $worker.Error; return }
     $S.Base = $worker.Written; $S.Cur = 0L
-    if ($worker.Fallback) { Start-NextJob; return }
-    $S.Jobs = @()
+    if ($worker.Fallback) { Start-Robocopy; return }
     Start-Check
 }
 function Update-LocalResume {
@@ -3540,8 +3686,16 @@ function Complete-Work {
     if ($S.Links -gt 0) { $msg += ' The skipped links stay in the old place too.' }
     Clear-CutClipboard; Stop-Work 'ok' $msg
 }
-function Stop-Work([string]$Outcome, [string]$Message, [string]$Details = '') {
+function Release-Transfer {
+    # Keep the volume locks until any copy started before the window opened has stopped.
+    if ($S.Direct) {
+        $S.Direct.CancelAndWait()
+        $S.Direct = $null
+    }
     if ($S.Queue) { $S.Queue.Dispose(); $S.Queue = $null }
+}
+function Stop-Work([string]$Outcome, [string]$Message, [string]$Details = '') {
+    Release-Transfer
     Close-Log; [RoboPaste.Native]::KeepAwake($false)
     $S.Outcome = $Outcome; Set-Phase 'done'; $ui.Bar.Value = if ($Outcome -eq 'ok') { 100 } else { $ui.Bar.Value }
     $ui.Now.Text = ''; $ui.Left.Text=''; $ui.Right.Text=''
@@ -3683,29 +3837,44 @@ $timer.Add_Tick({
         $win.Close()
     }
 })
-function Get-Sources {
-    $S.Sources = @(if ($ListFile) { Get-Content -LiteralPath $ListFile -Encoding UTF8 } else { Get-Clip })
+function Get-Sources([bool]$Once = $false) {
+    if ($ListFile) {
+        $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ListFile)
+        $S.Sources = [IO.File]::ReadAllLines($path)
+    } else { $S.Sources = @(Get-Clip -Once $Once) }
     if ($Cut) { $S.WasCut = $true }
 }
-function Start-Paste {
-    # Reading the clipboard and looking at the drives can take seconds (a busy clipboard, a slow share, a sleeping disk),
-    # so it waits until the window is on screen. Cancelled or closed by then: nothing may start, a cut would move files.
+function Start-Paste([bool]$Early = $false) {
+    if ($S.PasteStarted -or $S.Phase -ne 'scan') { return }
+    if (-not $Early -and -not $win.IsVisible) { return }
     try {
-        if ($S.Phase -ne 'scan' -or -not $win.IsVisible) { return }
-        Get-Sources
+        # Never wait for a busy clipboard or start a move before the window is up.
+        if ($Early -and ($Cut -or $ui.Resume.IsChecked -or -not [RoboPaste.Drive]::FixedPath($S.Dest))) { return }
+        if (-not $S.SourcesRead) {
+            Get-Sources $Early
+            $S.SourcesRead = -not $S.ClipBusy
+        }
+        if ($Early) {
+            if ($S.ClipBusy -or $S.WasCut -or $S.Sources.Count -gt 32) { return }
+            foreach ($path in $S.Sources) { if (-not [RoboPaste.Drive]::FixedPath($path)) { return } }
+        }
+        if ($S.Phase -ne 'scan' -or (-not $Early -and -not $win.IsVisible)) { return }
+        $S.PasteStarted = $true
         if ($ClipboardSequence -and $ClipboardSequence -ne [RoboPaste.Native]::GetClipboardSequenceNumber()) {
             Stop-Work 'stopped' 'The clipboard changed. Nothing was pasted. Select the files again and press Ctrl+V.'
             return
         }
-        if ($S.Phase -ne 'scan' -or -not $win.IsVisible) { return }
         Start-Work
     } catch { Stop-Work 'failed' "Something went wrong in this window: $($_.Exception.Message)" $_.ScriptStackTrace }
 }
 $win.Add_ContentRendered({
     [RoboPaste.Native]::TakeFront((New-Object Windows.Interop.WindowInteropHelper $win).Handle, $front)
-    # Below Render and Input, so the first picture is out before this keeps the window busy.
+    # Below Render and Input, so the first picture precedes moves and slow clipboard reads.
     [void]$win.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Background, [Action]{
         if ($Dest) { Start-Paste }
+        if (($S.Direct -and $S.Direct.Done) -or ($S.Phase -eq 'scan' -and $S.Scan.Done)) {
+            $timer.Interval = [TimeSpan]::FromMilliseconds(1)
+        }
         $timer.Start()
         if (-not $ResultFile -and (Test-Menu) -and (Test-UpdateDue $U.Settings ([datetime]::UtcNow))) { Start-Update 'check' $false }
     })
@@ -3739,7 +3908,8 @@ if ($Restartable) { $ui.Resume.IsChecked = $true }
 Set-Note ''; Set-Details ''; $ui.Head.Text = 'What do you want to copy?'
 if ($Dest) {
     $S.Dest = if ($PendingPaste) { $Dest } else { Get-RealDest $Dest ([RoboPaste.Native]::ParentCommand()) }
-    $ui.To.Text = $S.Dest; $ui.Head.Text = 'Looking at the files...'; Set-Phase 'scan'     # Start-Paste does the rest
+    $ui.To.Text = $S.Dest; $ui.Head.Text = 'Looking at the files...'
+    if (-not $PendingPaste) { Set-Phase 'scan' }
 } else {
     Get-Sources
     # Opened from a newer download while an older copy is in the right-click menu: replace that copy straight away.
@@ -3750,9 +3920,12 @@ if ($Dest) {
     if (-not $ResultFile -and (Test-Menu) -and (Get-PasteSettings).On -and -not [RoboPaste.Paste]::Tell((Get-WatchName), 0)) { try { Set-PasteWatch $true } catch { } }
     if ($updated) { Set-Note ("The installed RoboPaste was updated to this version ($ScriptVersion)." + $(if ($S.WasCut) { ' The files on the clipboard were cut, so they will be moved.' } else { '' })) 'Success' }
 }
-[void]$win.ShowDialog()
-$timer.Stop(); Close-Log
-if ($S.Queue) { $S.Queue.Dispose() }
+try {
+    if ($Dest) { Start-Paste $true }
+    [void]$win.ShowDialog()
+} finally {
+    $timer.Stop(); Close-Log; Release-Transfer
+}
 # PowerShell would wait for a request that is still under way before it ends.
 if ($U.Job -or @($UpdateAbandoned | Where-Object { -not $_.Handle.IsCompleted }).Count) {
     if ($U.Step -eq 'download') { try { [IO.Directory]::Delete($U.Folder, $true) } catch { } }

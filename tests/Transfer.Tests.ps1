@@ -21,6 +21,13 @@ function Start-Transfer([string]$Options, [string]$Script = $tool.FullName) {
     $argsLine = '-NoProfile -ExecutionPolicy Bypass -STA -File "{0}" -Dest "{1}\to" -ListFile "{1}\list" -ResultFile "{1}\result" {2}' -f $Script,$work,$Options
     Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList $argsLine
 }
+function Wait-ForQueue($Process) {
+    $limit = [datetime]::UtcNow.AddSeconds(30)
+    while (-not [IO.File]::Exists("$work\waiting")) {
+        if ($Process.HasExited -or [datetime]::UtcNow -ge $limit) { throw 'Transfer did not enter the queue' }
+        Start-Sleep -Milliseconds 100
+    }
+}
 function Receive-Transfer($Process) {
     if (-not $Process.WaitForExit(60000)) { $Process.Kill(); throw 'Transfer timed out' }
     if ($Process.ExitCode) { throw "Window failed with $($Process.ExitCode)" }
@@ -53,9 +60,8 @@ try {
         $hook = "Set-Phase 'queued'"
         [IO.File]::WriteAllText("$work\queue.ps1", $code.Replace($hook, $hook + "; [IO.File]::WriteAllText('$work\waiting','1')"))
         $process = Start-Transfer '-Cut -OnConflict both -Verify -Restartable' "$work\queue.ps1"
-        $limit = [datetime]::UtcNow.AddSeconds(30)
-        while (-not [IO.File]::Exists("$work\waiting") -and -not $process.HasExited -and [datetime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 100 }
-        Assert 'second process queues before touching files' ([IO.File]::Exists("$work\waiting") -and -not [IO.File]::Exists("$target\sub\a (2).txt"))
+        Wait-ForQueue $process
+        Assert 'second process queues before touching files' (-not [IO.File]::Exists("$target\sub\a (2).txt"))
     } finally { $queue.Dispose() }
     $r = Receive-Transfer $process
     Assert "verified move and restartable mode $($r | ConvertTo-Json -Compress)" ($r.outcome -eq 'ok' -and $r.note -match 'SHA-256' -and $r.jobs[0] -match ' /Z\b' -and -not [IO.Directory]::Exists($source))
@@ -130,6 +136,35 @@ try {
     Assert 'a fresh copy still checks for a changed target' ($r.outcome -eq 'problems' -and $r.details -match 'test.txt')
     if ([RoboPaste.Drive]::Kind($work) -in 'ssd','hdd' -and [RoboPaste.Drive]::ExactTimes($work)) {
         Assert 'fresh local batch used the direct worker' (@($r.jobs).Count -eq 0 -and $r.written -eq 8)
+
+        # Create a conflict while the other process waits for the disk.
+        Put "$work\waiting.txt" 'incoming'
+        Put "$work\list" "$work\waiting.txt"
+        [IO.File]::Delete("$work\waiting")
+        $queue = [RoboPaste.CopyQueue]::new(@([RoboPaste.Drive]::Resource($id)))
+        try {
+            Assert 'volume locked for early paste' $queue.TryEnter()
+            $process = Start-Transfer '' "$work\queue.ps1"
+            Wait-ForQueue $process
+            Assert 'early paste waits without creating a target' (-not [IO.File]::Exists("$work\to\waiting.txt"))
+            Put "$work\to\waiting.txt" 'a different file'
+        } finally { $queue.Dispose() }
+        $r = Receive-Transfer $process
+        Assert 'queued paste asks about a new conflict' ($r.outcome -eq 'ask' -and [IO.File]::ReadAllText("$work\to\waiting.txt") -eq 'a different file')
+
+        # A fresh file above the old 8 MiB cutoff should bypass Robocopy.
+        $big = "$work\large.bin"
+        [IO.File]::WriteAllBytes($big, [byte[]]::new(9MB))
+        Put "$work\list" $big
+        $guard = $code.Replace('function Start-Robocopy {', "function Start-Robocopy { throw 'unexpected fallback'")
+        [IO.File]::WriteAllText("$work\large.ps1", $guard)
+        $r = Receive-Transfer (Start-Transfer '-Verify' "$work\large.ps1")
+        Assert 'large new file uses the direct worker and passes SHA-256' ($r.outcome -eq 'ok' -and $r.note -match 'SHA-256' -and $r.written -eq 9MB -and !$r.jobs)
+        Put "$work\streams.txt" 'main'
+        Set-Content -LiteralPath "$work\streams.txt" -Stream extra -Value 'more'
+        Put "$work\list" "$work\streams.txt"
+        $r = Receive-Transfer (Start-Transfer '')
+        Assert 'deferred Robocopy job preserves alternate streams' ($r.outcome -eq 'ok' -and $r.jobs.Count -eq 1 -and (Get-Content "$work\to\streams.txt" -Stream extra) -eq 'more')
     }
 
     # A hosted window should use settings as of paste time and honor the
