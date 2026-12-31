@@ -15,13 +15,13 @@ Before starting a copy, RoboPaste checks what kind of storage sits on both the s
 | Drives involved | Threads | Retries | Unbuffered I/O (`/J`) |
 | --- | --- | --- | --- |
 | Local SSD to local SSD | `/MT:8` | `/R:2 /W:2` | On when average file size is 8 MB or larger |
-| Either local side is an HDD | `/MT:1` | `/R:2 /W:2` | On for local copies averaging 8 MB or larger unless restartable |
-| Either local side is a USB stick or SD card | `/MT:1` | `/R:2 /W:2` | Off because restartable mode is automatic |
-| Either side is a network share (UNC or mapped drive) | `/MT:8` (`/MT:1` if the other side is HDD/USB) | `/R:5 /W:5` | Off |
+| HDD or USB stick on the source side | `/MT:1` | `/R:2 /W:2` | On for local copies averaging 8 MB or larger, unless restartable or the destination is HDD/USB |
+| HDD or USB stick only on the destination side | `/MT:2` | `/R:2 /W:2` | Off (writes use the Windows write cache) |
+| Either side is a network share (UNC or mapped drive) | `/MT:8` (`/MT:1` if the source is HDD/USB, `/MT:2` if only the destination is) | `/R:5 /W:5` | Off |
 
-Hard drives and flash sticks slow down when eight transfers fight over the same disk, so RoboPaste drops to one file at a time (`/MT:1`). SSDs and network shares run eight files at once (`/MT:8`) to keep throughput high. When either side is a network share, retries increase to `/R:5 /W:5` to ride out short Wi-Fi or SMB drops, and `/J` is turned off so Windows keeps SMB caching active. When either side is a FAT or FAT32 stick, RoboPaste adds `/DST`, so a one-hour difference caused by daylight saving time does not make a file look changed.
+A slow source means one file at a time (`/MT:1`), because hard drives and flash cards slow down when transfers compete for the same disk. A slow destination alone gets two files at a time (`/MT:2`): the writes queue in the Windows cache, and `/J` stays off so that cache remains active. SSDs and network shares use eight files at once (`/MT:8`). On a network share, retries rise to `/R:5 /W:5` to ride out short drops. A FAT or FAT32 destination gets `/DST`, so the daylight-saving hour shift does not make files look changed.
 
-Restartable mode uses `/Z` and turns off `/J`. It is automatic for network shares and devices detected as USB sticks or memory cards. You can turn it on for other drives in **Advanced options**.
+Restartable mode (`/Z`) pre-sizes files and writes unbuffered, which is much slower on a fresh copy, especially over a share. RoboPaste passes `/Z` when **Restartable** is on, or automatically when a network or USB copy has something to resume (a partial or different file already at the destination). Fresh copies skip it; interrupting and pasting again still resumes them.
 
 Robocopy jobs use `/COPY:DAT /XJ`. Folder copies add `/E /DCOPY:DAT`. Loose files use `/NODCOPY` so their parent folder's attributes don't change the destination folder.
 
@@ -122,7 +122,7 @@ If a file already exists at the destination and differs in size or timestamp, Ro
 
 - For mapped drives, RoboPaste uses the original network path throughout the transfer, including Robocopy's internal retries. If the drive letter changes to another share, RoboPaste stops. Check the original destination before pasting again. A copy may already have arrived there. If the drive letter is disconnected, RoboPaste waits, even when the copy itself has finished. Reconnect the letter to the same share and it carries on.
 - If Robocopy reports a failure and a drive or share is offline, leave the window open. RoboPaste checks every three seconds and retries the interrupted command when the original volume or share returns. Reconnect it at the same path.
-- After a crash or reboot, **paste the same selection again** to the same destination. If asked, choose **Replace all** only if you want to replace the listed conflicts. With restartable copying enabled locally, RoboPaste compares complete 1 MiB blocks from the start of each eligible file and writes from the first difference. The completion message shows how much it reused. Files with extra data streams, compressed or encrypted files, sparse files and other special cases go through Robocopy and may start over. Network transfers use Robocopy's restartable mode. Numbered copies start over.
+- After a crash or reboot, **paste the same selection again** to the same destination. If asked, choose **Replace all** only if you want to replace the listed conflicts. With restartable copying enabled locally, RoboPaste compares complete 1 MiB blocks from the start of each eligible file and writes from the first difference. The completion message shows how much it reused. Files with extra data streams, compressed or encrypted files, sparse files and other special cases go through Robocopy and may start over. Network transfers use Robocopy's restartable mode when resuming an interrupted copy (or when Restartable is switched on). Numbered copies start over.
 - For failed files, fix the cause (for example, close the app that has a file open) and choose **Retry failed files**. Confirm replacement of the failed paths. RoboPaste retries just those files and checks the affected folders again. If an entire folder could not be read, paste it again once access is restored.
 - **Cancel** leaves destination files in place. Some may be incomplete, even if they show the full size. Review them before pasting again. Turn on **Verify file contents with SHA-256** to catch incomplete copies with matching sizes and dates.
 

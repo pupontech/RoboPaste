@@ -222,6 +222,18 @@ try {
     Assert 'IsFat: temp folder, network path and nonsense are not FAT' (-not [RoboPaste.Drive]::IsFat($work) -and -not [RoboPaste.Drive]::IsFat('\\server\share\x') -and -not [RoboPaste.Drive]::IsFat('?:\x'))
     $sides = @(Get-Sides (Get-Plan @("$work\cut\src\a.txt") "$work\cut\dst"))
     Assert 'Get-Sides: every side has Name, Kind and a true/false Fat' ($sides.Count -eq 2 -and @($sides | Where-Object { $_.Name -and $_.Kind -and $_.Fat -is [bool] -and -not $_.Fat }).Count -eq 2)
+
+    # --- threads and write cache: slow destination only vs slow source ---
+    $hddDest = Select-Threads @(@{Name='C:';Kind='ssd';Dest=$false}, @{Name='D:';Kind='hdd';Dest=$true})
+    Assert 'Select-Threads: HDD destination only takes 2 files and keeps the write cache' ($hddDest.Count -eq 2 -and $hddDest.SlowDest) ($hddDest | ConvertTo-Json -Compress)
+    $hddSrc = Select-Threads @(@{Name='D:';Kind='hdd';Dest=$false}, @{Name='C:';Kind='ssd';Dest=$true})
+    Assert 'Select-Threads: HDD source stays at one file and keeps /J' ($hddSrc.Count -eq 1 -and -not $hddSrc.SlowDest) ($hddSrc | ConvertTo-Json -Compress)
+    $hddBoth = Select-Threads @(@{Name='D:';Kind='hdd';Dest=$false}, @{Name='E:';Kind='hdd';Dest=$true})
+    Assert 'Select-Threads: HDD on both sides stays at one file and drops /J' ($hddBoth.Count -eq 1 -and $hddBoth.SlowDest) ($hddBoth | ConvertTo-Json -Compress)
+    $usbDest = Select-Threads @(@{Name='C:';Kind='ssd';Dest=$false}, @{Name='F:';Kind='usb';Dest=$true}, @{Name='Y:';Kind='network';Dest=$false})
+    Assert 'Select-Threads: USB destination only takes 2 files, network stays on' ($usbDest.Count -eq 2 -and $usbDest.SlowDest -and $usbDest.Network) ($usbDest | ConvertTo-Json -Compress)
+    $jPlan = Get-Plan @("$work\cut\src\a.txt") "$work\cut\dst"
+    Assert 'Get-Jobs: /J only when unbuffered is asked' ((@(Get-Jobs $jPlan 'overwrite' $true 2)[0] -match ' /J\b') -and (@(Get-Jobs $jPlan 'overwrite' $false 2)[0] -notmatch ' /J\b'))
 } catch { $failed++; "FAIL  stopped by an error: $($_.Exception.Message)"; $_.ScriptStackTrace
 } finally {
     foreach ($d in $denied) { if ([IO.Directory]::Exists($d)) { [void](icacls.exe $d /remove:d $env:USERNAME) } }

@@ -51,7 +51,7 @@ function Show-StartError($Err) {
 trap { if ($LibOnly -or $ResultFile) { break }; Show-StartError $_; exit 1 }
 
 $ScriptVersion = 'v0.15'
-$Threads = 8                  # files at once; 1 when either side is a hard drive or a USB stick / SD card
+$Threads = 8                  # files at once; 1 when the source is HDD/USB, 2 when only the destination is
 $BigFileAverage = 8MB         # average file size from which unbuffered copying (/J) is used
 $AppDir = if ($env:ROBOPASTE_APPDIR) { $env:ROBOPASTE_APPDIR } else { Join-Path $env:LOCALAPPDATA 'RIT-RoboPaste' }   # the variable is for tests
 $ScriptPath = $PSCommandPath
@@ -1087,18 +1087,29 @@ function Get-Plan([string[]]$Sources, [string]$Destination) {
 }
 
 function Select-Threads([hashtable[]]$Sides) {
-    # One file at a time as soon as one side is a drive that slows down when it has to jump around.
+    # A slow source means one file at a time. A slow destination alone gets 2: the writes
+    # queue in the system cache, as with TeraCopy's default of 2 threads.
     $net = (@($Sides | Where-Object { $_.Kind -eq 'network' }).Count -gt 0)
     $names = @{ hdd='a hard drive'; usb='a USB stick or memory card' }
-    foreach ($x in $Sides) { if ($names.ContainsKey($x.Kind)) { return @{ Count=1; Network=$net; Why="One file at a time: $($x.Name) is $($names[$x.Kind])" } } }
-    @{ Count=$Threads; Network=$net; Why=if ($net) { "$Threads files at a time (network share)" } else { "$Threads files at a time" } }
+    $slow = @($Sides | Where-Object { $names.ContainsKey($_.Kind) })
+    if ($slow.Count -gt 0) {
+        $slowSrc = @($slow | Where-Object { -not $_.Dest })
+        $slowDst = @($slow | Where-Object { $_.Dest })
+        if ($slowSrc.Count -eq 0 -and $slowDst.Count -gt 0) {
+            $x = $slowDst[0]
+            return @{ Count=2; Network=$net; SlowDest=$true; Why="2 files at a time: $($x.Name) is $($names[$x.Kind]) at the destination" }
+        }
+        $x = if ($slowSrc.Count -gt 0) { $slowSrc[0] } else { $slow[0] }
+        return @{ Count=1; Network=$net; SlowDest=($slowDst.Count -gt 0); Why="One file at a time: $($x.Name) is $($names[$x.Kind])" }
+    }
+    @{ Count=$Threads; Network=$net; SlowDest=$false; Why=if ($net) { "$Threads files at a time (network share)" } else { "$Threads files at a time" } }
 }
 function Get-Sides($Plan) {
     $roots = @{}
     foreach ($p in @($Plan.Items | ForEach-Object Source) + $Plan.Dest) {
-        $root = [IO.Path]::GetPathRoot($p); $where = if ($p -eq $Plan.Dest) { $p } else { [IO.Path]::GetDirectoryName($p) }
+        $root = [IO.Path]::GetPathRoot($p); $isDest = ($p -eq $Plan.Dest); $where = if ($isDest) { $p } else { [IO.Path]::GetDirectoryName($p) }
         if (-not $where) { $where = $p }
-        if (-not $roots.ContainsKey($where)) { $roots[$where] = 1; @{ Name=$root.TrimEnd('\'); Kind=[RoboPaste.Drive]::Kind($where); Fat=[RoboPaste.Drive]::IsFat($where); Exact=[RoboPaste.Drive]::ExactTimes($where) } }
+        if (-not $roots.ContainsKey($where)) { $roots[$where] = 1; @{ Name=$root.TrimEnd('\'); Kind=[RoboPaste.Drive]::Kind($where); Fat=[RoboPaste.Drive]::IsFat($where); Exact=[RoboPaste.Drive]::ExactTimes($where); Dest=$isDest } }
     }
 }
 
@@ -3043,7 +3054,9 @@ function Start-QueuedWork {
     $ui.Head.Text = 'Looking at the files...'; $ui.Left.Text=''; $ui.Right.Text=''; $ui.Now.Text=''
     # FAT and FAT32 store local time, so their dates can be an hour off after the clocks change.
     $S.Sides = @(Get-Sides $S.Plan); $S.Dst = @($S.Sides | Where-Object { $_.Fat }).Count -gt 0
-    $S.Resume = $ui.Resume.IsChecked -or @($S.Sides | Where-Object { $_.Kind -in 'network','usb' }).Count -gt 0
+    $S.UserResume = [bool]$ui.Resume.IsChecked
+    $S.AutoResume = @($S.Sides | Where-Object { $_.Kind -in 'network','usb' }).Count -gt 0
+    $S.Resume = $S.UserResume -or $S.AutoResume
     $S.Transfer.LocalResume = $S.Resume -and -not @($S.Sides | Where-Object { $_.Kind -eq 'network' }).Count
     $S.Transfer.ExactTime = $S.Transfer.LocalResume -and -not $S.Dst -and -not @($S.Sides | Where-Object { -not $_.Exact }).Count
     $S.Scan = New-Scan $S.Plan $null $S.Dst $false $S.Transfer
@@ -3073,6 +3086,9 @@ function Start-Copy([string]$Mode) {
         if (-not $S.Plan.Items.Count) { Clear-CutClipboard; Stop-Work 'ok' "$($S.Renamed) item(s) moved directly without copying."; return }
     }
     $S.Transfer.Mode = $Mode
+    # /Z pre-sizes files and writes unbuffered: slow on a fresh copy, especially over a share.
+    # Use it when Restartable was asked for, or when the destination already has data to resume.
+    $S.Restartable = [bool]$S.UserResume -or ([bool]$S.AutoResume -and $c.DiffFiles -gt 0)
     $extra = switch ($Mode) { 'overwrite' { $c.DiffBytes } 'both' { $c.DiffBytes } 'newer' { $c.NewerBytes } default { 0 } }
     $S.Total = $c.NewBytes + $extra
     $S.KeepDiff = $(switch ($Mode) { 'overwrite' { 0 } 'both' { 0 } 'newer' { $c.DiffFiles - $c.NewerFiles } default { $c.DiffFiles } })
@@ -3084,7 +3100,8 @@ function Start-Copy([string]$Mode) {
     $how = Select-Threads $S.Sides; $ui.Hint.Text = $how.Why; $S.Workers = [Math]::Min(4, $how.Count)
     $S.Steps = @(Get-Steps $S.Plan $S.WasCut); $S.StepNo = 0
     $S.Jobs = @(foreach ($step in $S.Steps) {
-        $jobs = @(Get-Jobs $step.Plan $Mode ($count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage) $how.Count $how.Network $S.Dst $S.Resume $S.Transfer.ExactTime)
+        # Unbuffered (/J) bypasses the write cache; skip it for an HDD/USB destination, as TeraCopy does.
+        $jobs = @(Get-Jobs $step.Plan $Mode ($count -gt 0 -and ($S.Total / $count) -ge $BigFileAverage -and -not $how.SlowDest) $how.Count $how.Network $S.Dst $S.Restartable $S.Transfer.ExactTime)
         $made += $jobs.Count; $step.End = $made; $jobs
     })
     $S.JobNo = 0; $S.Base = 0L; $S.Cur = 0L; $S.Reused = 0L; $S.Rate.Clear(); $S.Clock = [Diagnostics.Stopwatch]::StartNew()
