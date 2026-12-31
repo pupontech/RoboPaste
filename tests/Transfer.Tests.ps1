@@ -120,6 +120,46 @@ try {
     [IO.File]::WriteAllText("$work\busy.ps1", $simulation)
     $r = Receive-Transfer (Start-Transfer '-OnConflict skip -Cut' "$work\busy.ps1")
     Assert "retry a locked file and respect skips $($r | ConvertTo-Json -Compress)" ($r.outcome -eq 'ok' -and $r.jobs[0] -match 'busy.txt' -and $r.jobs[0] -notmatch 'skip.txt' -and [IO.File]::Exists("$source\sub\skip.txt") -and [IO.File]::ReadAllText("$target\sub\skip.txt") -eq 'leave this alone' -and [IO.File]::ReadAllText("$target\sub\busy.txt") -eq 'temporarily locked')
+    # A successful write alone cannot prove the target is still correct.
+    Put "$work\check\test.txt" 'original'
+    Put "$work\list" "$work\check"
+    $hook = 'function Start-Check {'
+    $change = '[IO.File]::AppendAllText("$PSScriptRoot\to\check\test.txt", " changed")'
+    [IO.File]::WriteAllText("$work\check.ps1", $code.Replace($hook, $hook + [Environment]::NewLine + $change))
+    $r = Receive-Transfer (Start-Transfer '' "$work\check.ps1")
+    Assert 'a fresh copy still checks for a changed target' ($r.outcome -eq 'problems' -and $r.details -match 'test.txt')
+    if ([RoboPaste.Drive]::Kind($work) -in 'ssd','hdd' -and [RoboPaste.Drive]::ExactTimes($work)) {
+        Assert 'fresh local batch used the direct worker' (@($r.jobs).Count -eq 0 -and $r.written -eq 8)
+    }
+
+    # A hosted window should use settings as of paste time and honor the
+    # clipboard generation, even though the helper loaded the window earlier.
+    $savedScript = $ScriptPath
+    $ScriptPath = "$work\hosted.ps1"
+    $hook = '$PendingPaste.Ready.Set()'
+    $configure = '$ListFile = "$PSScriptRoot\list"; $ResultFile = "$PSScriptRoot\result"; '
+    [IO.File]::WriteAllText($ScriptPath, $code.Replace($hook, $configure + $hook))
+    Put "$work\fresh\test.txt" 'verified'
+    Put "$work\list" "$work\fresh"
+    foreach ($sequence in 4294967295, 0) {
+        $window = New-PasteWindow
+        try {
+            Assert 'hosted window is ready' $window.Request.Ready.Wait(20000)
+            Assert 'no result before a paste request' (-not [IO.File]::Exists("$work\result"))
+            Put "$work\app\transfer.json" ('{"Verify":' + $(if ($sequence) { 'false' } else { 'true' }) + '}')
+            Assert 'paste request accepted' (Send-PasteRequest $window "$work\to" $sequence)
+            Assert 'a second paste must use a separate window' (-not (Send-PasteRequest $window "$work\to" 0))
+            if (-not $window.Handle.AsyncWaitHandle.WaitOne(30000)) { $window.Shell.Stop(); throw 'Hosted window timed out' }
+        } finally { Close-PasteWindow $window }
+        $result = [IO.File]::ReadAllText("$work\result") | ConvertFrom-Json
+        [IO.File]::Delete("$work\result")
+        if ($sequence) {
+            Assert 'stale hosted paste is refused' ($result.outcome -eq 'stopped' -and -not [IO.Directory]::Exists("$work\to\fresh"))
+        } else {
+            Assert 'hosted paste still verifies the files' ($result.outcome -eq 'ok' -and $result.note -match 'SHA-256' -and [IO.File]::ReadAllText("$work\to\fresh\test.txt") -eq 'verified')
+        }
+    }
+    $ScriptPath = $savedScript
     'All passed'
 } finally {
     $env:ROBOPASTE_APPDIR = $oldApp

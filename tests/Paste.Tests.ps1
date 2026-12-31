@@ -65,7 +65,9 @@ function Set-Front {
 function Get-Box {
     # The question, when it is on the screen.
     $c = New-Object Windows.Automation.AndCondition (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$helper)), (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::IsOffscreenProperty, $false))
-    [Windows.Automation.AutomationElement]::RootElement.FindFirst('Children', $c)
+    foreach ($candidate in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $c)) {
+        if (Find-In $candidate 'Windows copy') { return $candidate }
+    }
 }
 function Find-In($Box, [string]$Name) { $Box.FindFirst('Descendants', (New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty, $Name))) }
 function Push-Paste { Set-Front; if (-not (Wait-For { -not [Keys]::Free() } 3)) { throw 'The helper did not take Ctrl+V' }; if (-not [Keys]::Press($top, 0x11, 0x56)) { throw 'Another window came to the front, so no key was pressed' } }
@@ -130,7 +132,15 @@ try {
         (Find-In $box "Remember my choice and don't ask again").GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle(); Push-Button 'RoboPaste'
         Assert 'RoboPaste: it copies' (Wait-For { (Test-Path -LiteralPath "$dest\one.txt") -and (Test-Path -LiteralPath "$dest\set\two.txt") } 20)
         $r = Get-PasteSettings; Assert 'remember: is kept' ($r.On -and -not $r.Ask -and $r.Choice -eq 'robopaste')
-        function Close-Robo { foreach ($x in @(Get-Ours | Where-Object { $_.CommandLine -like '* -Dest *' })) { Stop-Process -Id $x.ProcessId -Force -ErrorAction SilentlyContinue } }
+        function Close-Robo {
+            $owner = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$helper)
+            foreach ($candidate in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $owner)) {
+                if ($candidate.Current.Name -eq 'Copy finished - RoboPaste') {
+                    $candidate.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+                }
+            }
+            foreach ($x in @(Get-Ours | Where-Object { $_.CommandLine -like '* -Dest *' })) { Stop-Process -Id $x.ProcessId -Force -ErrorAction SilentlyContinue }
+        }
         Start-Sleep -Milliseconds 500; Close-Robo; Get-ChildItem -LiteralPath $dest | Remove-Item -Recurse -Force
         Push-Paste
         Assert 'remembered: RoboPaste copies without a question' ((Wait-For { Test-Path -LiteralPath "$dest\set\two.txt" } 20) -and -not (Get-Box))

@@ -232,6 +232,44 @@ try {
     Assert 'Select-Threads: HDD on both sides stays at one file and drops /J' ($hddBoth.Count -eq 1 -and $hddBoth.SlowDest) ($hddBoth | ConvertTo-Json -Compress)
     $usbDest = Select-Threads @(@{Name='C:';Kind='ssd';Dest=$false}, @{Name='F:';Kind='usb';Dest=$true}, @{Name='Y:';Kind='network';Dest=$false})
     Assert 'Select-Threads: USB destination only takes 2 files, network stays on' ($usbDest.Count -eq 2 -and $usbDest.SlowDest -and $usbDest.Network) ($usbDest | ConvertTo-Json -Compress)
+    $sides = @(@{Name='C:';Kind='ssd';Dest=$false}, @{Name='D:';Kind='hdd';Dest=$true})
+    Assert 'small writes: batch size and average size limits' ((Select-Threads $sides 31 1MB).Count -eq 2 -and
+        (Select-Threads $sides 32 32MB).Count -eq 4 -and (Select-Threads $sides 32 (32MB+1)).Count -eq 2)
+    $sides[1].Kind = 'usb'; $sides[0].Kind = 'network'
+    $how = Select-Threads $sides 200 3MB
+    Assert 'small network to USB writes retain network retries and caching' ($how.Count -eq 4 -and $how.Network -and $how.SlowDest)
+    $sides[0].Kind = 'hdd'
+    Assert 'small batches never raise source HDD concurrency' ((Select-Threads $sides 200 3MB).Count -eq 1)
+
+    # Run a fresh batch independently of the UI and the machine's drive type.
+    $inDir = "$work\batch\in"; $outDir = "$work\batch\out"
+    [void][IO.Directory]::CreateDirectory($outDir)
+    [void][IO.Directory]::CreateDirectory("$inDir\empty")
+    New-File "$inDir\sub\one" 'new data' $base
+    New-File "$inDir\two" '' $base
+    [IO.Directory]::SetLastWriteTimeUtc($inDir,$base)
+    $plan = Get-Plan @($inDir) $outDir
+    $batch = (Wait-Scan (New-Scan $plan $null -PrepareCopy $true)).Batch
+    $batch.Paused = $true; $batch.Start(4); $batch.Cancel = $true
+    [void](Wait-Scan $batch)
+    Assert 'cancel while paused leaves the destination empty' (-not [IO.Directory]::Exists("$outDir\in"))
+    $batch = (Wait-Scan (New-Scan $plan $null -PrepareCopy $true)).Batch
+    $batch.Start(4); [void](Wait-Scan $batch)
+    Assert 'direct copy preserves empty folders, data, lengths and times' (-not $batch.Error -and -not $batch.Fallback -and
+        [IO.Directory]::Exists("$outDir\in\empty") -and [IO.File]::ReadAllText("$outDir\in\sub\one") -eq 'new data' -and
+        [IO.File]::Exists("$outDir\in\two") -and $batch.Written -eq 8 -and
+        [IO.Directory]::GetLastWriteTimeUtc("$outDir\in") -eq $base -and [IO.File]::GetLastWriteTimeUtc("$outDir\in\sub\one") -eq $base) $batch.Error
+    Assert 'existing tree goes through robocopy' ($null -eq (Wait-Scan (New-Scan $plan $null -PrepareCopy $true)).Batch)
+    $plan = Get-Plan @("$inDir\two") $outDir
+    $batch = (Wait-Scan (New-Scan $plan $null -PrepareCopy $true)).Batch
+    New-File "$outDir\two" 'late arrival' $base
+    $batch.Start(2); [void](Wait-Scan $batch)
+    Assert 'late arrival is preserved and reported' ($batch.Error -and [IO.File]::ReadAllText("$outDir\two") -eq 'late arrival')
+    $plan = Get-Plan @("$inDir\sub\one") $outDir
+    Set-Content -LiteralPath "$inDir\sub\one" -Stream extra -Value 'data'
+    $batch = (Wait-Scan (New-Scan $plan $null -PrepareCopy $true)).Batch
+    $batch.Start(2); [void](Wait-Scan $batch)
+    Assert 'alternate stream defers the batch before creating files' ($batch.Fallback -and -not [IO.File]::Exists("$outDir\one"))
     $jPlan = Get-Plan @("$work\cut\src\a.txt") "$work\cut\dst"
     Assert 'Get-Jobs: /J only when unbuffered is asked' ((@(Get-Jobs $jPlan 'overwrite' $true 2)[0] -match ' /J\b') -and (@(Get-Jobs $jPlan 'overwrite' $false 2)[0] -notmatch ' /J\b'))
 } catch { $failed++; "FAIL  stopped by an error: $($_.Exception.Message)"; $_.ScriptStackTrace
